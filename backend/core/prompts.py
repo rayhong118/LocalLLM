@@ -39,10 +39,3 @@ REDIRECT_MSG_TEMPLATE = (
     "You MUST switch to an alternate specialized skill or call done() if the goal has been achieved. "
     "Do NOT repeat the last failed action. Choose a different valid action now."
 )
-
-PRE_FLIGHT_DATA_PROMPT = """You already completed all the work. Call done() immediately with the results below.
-RULES: Copy the full report block below (including the title, tables, and 📊 SUMMARY line) directly into done(). Do NOT include this instruction text. Do NOT navigate or re-search.
-
-{pre_flight_data}
-
-Call done(text=<results above>, success=True) now."""
