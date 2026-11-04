@@ -245,6 +245,20 @@ button.danger:hover:not(:disabled) {
     animation: spin 0.8s linear infinite;
 }
 
+/* Inline spinner for compact buttons */
+.spinner--sm {
+    width: 11px;
+    height: 11px;
+    border-width: 2px;
+}
+
+/* Full-page / section loading spinner */
+.spinner--lg {
+    width: 1.75rem;
+    height: 1.75rem;
+    border-width: 3px;
+}
+
 @keyframes shimmer {
     0% { background-position: -200% 0; }
     100% { background-position: 200% 0; }
@@ -259,6 +273,10 @@ button.danger:hover:not(:disabled) {
 
 /* Markdown Formatted Content in Light Mode */
 .markdown-body {
+    font-size: 0.95rem;
+    line-height: 1.6;
+    word-break: break-word;
+    overflow-wrap: break-word;
     color: var(--color-text-body);
 }
 
@@ -566,3 +584,237 @@ button.danger:hover:not(:disabled) {
     }
 }
 
+
+/* ==========================================================================
+   Task Card Surface & Sections
+   ========================================================================== */
+.glass-card.task-card {
+    position: relative;
+    padding: 1.25rem;
+    border: 1px solid var(--color-border);
+}
+
+/* Keep the neutral border on hover; RUNNING cards get the pulse instead */
+.glass-card.task-card:hover {
+    border-color: var(--color-border);
+}
+
+.glass-card.task-card.RUNNING {
+    border-width: 1.5px;
+    animation: pulseBorder 2.5s infinite ease-in-out;
+}
+
+.task-footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.task-timestamp {
+    font-size: 0.75rem;
+    color: var(--color-text-muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+}
+
+.output-container {
+    margin-top: 1rem;
+    padding: 1.25rem;
+    background: var(--color-bg-alt);
+    border-radius: 8px;
+    border: 1px solid var(--color-border);
+    border-left: 4px solid var(--color-brand);
+    animation: slideDown 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* ==========================================================================
+   Badges & Pills
+   ========================================================================== */
+.status-badge {
+    display: inline-block;
+    padding: 0.25rem 0.75rem;
+    border-radius: 999px;
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    white-space: nowrap;
+    background-color: var(--color-neutral-bg);
+    color: var(--color-neutral);
+}
+
+.status-badge--daily     { background-color: var(--color-primary-soft);     color: var(--color-primary-active); }
+.status-badge--weekly    { background-color: var(--color-accent-purple-bg); color: var(--color-accent-purple); }
+.status-badge--monthly   { background-color: var(--color-success-bg);       color: #047857; }
+.status-badge--success   { background-color: var(--color-success-bg);       color: var(--color-success); }
+.status-badge--partial   { background-color: var(--color-warning-bg);       color: #b45309; }
+.status-badge--no-result { background-color: var(--color-neutral-bg);       color: var(--color-text-muted); }
+.status-badge--running   { background-color: var(--color-warning-bg);       color: var(--color-warning); }
+.status-badge--pending   { background-color: var(--color-primary-soft);     color: var(--color-primary-active); }
+.status-badge--failed    { background-color: var(--color-error-bg);         color: var(--color-error); }
+
+/* Small neutral informational pill (e.g. "Silent on No Result", "Keep N runs") */
+.meta-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.2rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 600;
+    white-space: nowrap;
+    background-color: var(--color-bg-alt);
+    color: var(--color-text-muted);
+    border: 1px solid var(--color-border);
+}
+
+/* ==========================================================================
+   Context Chips (TaskItem, TaskForm)
+   ========================================================================== */
+.chip-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-bottom: 0.75rem;
+}
+
+.chip-row-label {
+    font-size: 0.75rem;
+    color: var(--color-text-muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-weight: 600;
+}
+
+.chip-row--md {
+    gap: 0.5rem;
+    margin-bottom: 1.25rem;
+}
+
+.chip-row--md .chip-row-label {
+    font-size: 0.8rem;
+    gap: 0.35rem;
+}
+
+.chip-empty {
+    font-size: 0.72rem;
+    color: var(--color-text-light);
+    font-style: italic;
+}
+
+.chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.15rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    background-color: var(--color-primary-soft);
+    color: var(--color-primary-active);
+    border: 1px solid var(--color-primary-border);
+}
+
+.chip.chip--md {
+    gap: 0.35rem;
+    padding: 0.25rem 0.65rem;
+    font-size: 0.75rem;
+}
+
+button.chip-remove {
+    background: none;
+    border: none;
+    color: var(--color-primary);
+    padding: 1px;
+    display: flex;
+    align-items: center;
+    gap: 0;
+    border-radius: 50%;
+}
+
+button.chip-add {
+    padding: 0.15rem 0.55rem;
+    font-size: 0.72rem;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    margin-left: 0.2rem;
+}
+
+button.chip-add.chip--md {
+    padding: 0.25rem 0.65rem;
+    font-size: 0.75rem;
+    gap: 0.25rem;
+    margin-left: 0;
+}
+
+/* ==========================================================================
+   Compact & Utility Buttons
+   ========================================================================== */
+button.btn-sm {
+    font-size: 0.75rem;
+    padding: 0.35rem 0.75rem;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+button.btn-sm:disabled {
+    opacity: 0.7;
+}
+
+button.btn-sm.btn-sm--icon {
+    padding: 0.35rem 0.6rem;
+}
+
+/* Borderless icon-only button (row actions) */
+button.btn-ghost-icon {
+    padding: 5px;
+    border-radius: 6px;
+    border: none;
+    background: none;
+    color: var(--color-text-light);
+    transition: color 0.2s;
+}
+
+/* Text-style button, e.g. "View Result" toggle */
+button.link-button {
+    background: none;
+    border: none;
+    padding: 4px 8px;
+    font-size: 0.75rem;
+    color: var(--color-info);
+    font-weight: 600;
+    gap: 0.2rem;
+    border-radius: 4px;
+    transition: color 0.2s;
+}
+
+button.link-button:hover {
+    color: var(--color-primary);
+}
+
+/* Hover intent modifiers (declared after button.secondary so they win on hover) */
+button.hover-primary:hover:not(:disabled) {
+    color: var(--color-primary);
+}
+
+button.hover-danger:hover:not(:disabled) {
+    color: var(--color-error);
+    border-color: rgba(220, 38, 38, 0.4);
+}
+
+/* Transient "Copied!" confirmation state */
+button.secondary.is-copied,
+button.secondary.is-copied:hover:not(:disabled) {
+    border-color: var(--color-success);
+    color: var(--color-success);
+    background: var(--color-success-bg);
+}

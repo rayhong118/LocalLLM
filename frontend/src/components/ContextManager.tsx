@@ -351,44 +351,16 @@ export const ContextManager: React.FC = () => {
                     }}
                   >
                     <button
-                      className="secondary"
+                      className="btn-ghost-icon hover-primary"
                       onClick={() => startEdit(ctx)}
                       title="Edit Context"
-                      style={{
-                        padding: '5px',
-                        borderRadius: '6px',
-                        border: 'none',
-                        background: 'none',
-                        cursor: 'pointer',
-                        color: 'var(--color-text-light)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        transition: 'color 0.2s'
-                      }}
-                      onMouseEnter={(e) => (e.currentTarget.style.color = 'var(--color-primary)')}
-                      onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--color-text-light)')}
                     >
                       <Edit2 size={15} />
                     </button>
                     <button
-                      className="secondary"
+                      className="btn-ghost-icon hover-danger"
                       onClick={() => deleteContext(ctx.id)}
                       title="Delete Context"
-                      style={{
-                        padding: '5px',
-                        borderRadius: '6px',
-                        border: 'none',
-                        background: 'none',
-                        cursor: 'pointer',
-                        color: 'var(--color-text-light)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        transition: 'color 0.2s'
-                      }}
-                      onMouseEnter={(e) => (e.currentTarget.style.color = 'var(--color-error)')}
-                      onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--color-text-light)')}
                     >
                       <Trash2 size={15} />
                     </button>

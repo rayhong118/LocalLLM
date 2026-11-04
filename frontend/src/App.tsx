@@ -203,7 +203,7 @@ export const App: React.FC = () => {
                   borderRadius: '16px'
                 }}
               >
-                <span className="spinner" style={{ width: '1.75rem', height: '1.75rem', borderWidth: '3px' }}></span>
+                <span className="spinner spinner--lg"></span>
                 <span>Loading tasks history...</span>
               </div>
             ) : (

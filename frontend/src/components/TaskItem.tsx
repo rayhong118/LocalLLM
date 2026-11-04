@@ -47,6 +47,51 @@ marked.use({
   }
 });
 
+/** Maps a task to its `status-badge--*` color modifier (recurring frequency takes precedence over status). */
+const getBadgeVariant = (task: Task): string | null => {
+  switch (task.frequency) {
+    case 'DAILY':
+      return 'daily';
+    case 'WEEKLY':
+      return 'weekly';
+    case 'MONTHLY':
+      return 'monthly';
+  }
+  switch (task.status) {
+    case 'SUCCESS':
+    case 'COMPLETED':
+      return 'success';
+    case 'PARTIAL_SUCCESS':
+      return 'partial';
+    case 'NO_RESULT':
+      return 'no-result';
+    case 'RUNNING':
+      return 'running';
+    case 'PENDING':
+      return 'pending';
+    case 'FAILED':
+      return 'failed';
+    default:
+      return null; // base .status-badge neutral colors
+  }
+};
+
+const getBadgeLabel = (task: Task, isStarting: boolean): string => {
+  if (task.frequency !== 'ONCE') {
+    return task.frequency === 'DAILY' && task.weekday_only ? 'WEEKDAYS' : task.frequency;
+  }
+  switch (task.status) {
+    case 'PARTIAL_SUCCESS':
+      return 'PARTIAL SUCCESS';
+    case 'NO_RESULT':
+      return 'NO RESULT';
+    case 'PENDING':
+      return isStarting ? 'STARTING' : 'QUEUED';
+    default:
+      return task.status;
+  }
+};
+
 interface TaskItemProps {
   task: Task;
   onDelete: (id: number, needCancel: boolean) => void;
@@ -237,101 +282,19 @@ export const TaskItem: React.FC<TaskItemProps> = ({
   }, [hasOutput, cleanMarkdown]);
 
   const canEditContext = task.frequency !== 'ONCE' || task.status === 'PENDING' || task.status === 'FAILED';
+  const isStartingNow = runStage === 'STARTING' || isLocalStarting;
+  const badgeVariant = getBadgeVariant(task);
+  const badgeClassName = badgeVariant ? `status-badge status-badge--${badgeVariant}` : 'status-badge';
+  const badgeLabel = getBadgeLabel(task, isStartingNow);
 
   return (
-    <div
-      className={`glass-card task-card animate-fade-in ${task.status}`}
-      style={{
-        position: 'relative',
-        padding: '1.25rem',
-        border: '1px solid var(--color-border)',
-        animation: task.status === 'RUNNING' ? 'pulseBorder 2.5s infinite ease-in-out' : undefined,
-        borderWidth: task.status === 'RUNNING' ? '1.5px' : '1px'
-      }}
-    >
+    <div className={`glass-card task-card animate-fade-in ${task.status}`}>
       <div className="task-header">
         <div className="task-badges">
-          <span
-            className="status-badge"
-            style={{
-              padding: '0.25rem 0.75rem',
-              borderRadius: '999px',
-              fontSize: '0.7rem',
-              fontWeight: 700,
-              textTransform: 'uppercase',
-              whiteSpace: 'nowrap',
-              display: 'inline-block',
-              backgroundColor:
-                task.frequency === 'DAILY'
-                  ? 'var(--color-primary-soft)'
-                  : task.frequency === 'WEEKLY'
-                    ? 'var(--color-accent-purple-bg)'
-                    : task.frequency === 'MONTHLY'
-                      ? 'rgba(16, 185, 129, 0.12)'
-                      : task.status === 'SUCCESS' || task.status === 'COMPLETED'
-                        ? 'var(--color-success-bg)'
-                        : task.status === 'PARTIAL_SUCCESS'
-                          ? 'var(--color-warning-bg)'
-                          : task.status === 'NO_RESULT'
-                            ? 'var(--color-neutral-bg)'
-                            : task.status === 'RUNNING'
-                              ? 'var(--color-warning-bg)'
-                              : task.status === 'PENDING'
-                                ? 'var(--color-primary-soft)'
-                                : task.status === 'FAILED'
-                                  ? 'var(--color-error-bg)'
-                                  : 'var(--color-neutral-bg)',
-              color:
-                task.frequency === 'DAILY'
-                  ? 'var(--color-primary-active)'
-                  : task.frequency === 'WEEKLY'
-                    ? 'var(--color-accent-purple)'
-                    : task.frequency === 'MONTHLY'
-                      ? '#047857'
-                      : task.status === 'SUCCESS' || task.status === 'COMPLETED'
-                        ? 'var(--color-success)'
-                        : task.status === 'PARTIAL_SUCCESS'
-                          ? '#b45309'
-                          : task.status === 'NO_RESULT'
-                            ? 'var(--color-text-muted)'
-                            : task.status === 'RUNNING'
-                              ? 'var(--color-warning)'
-                              : task.status === 'PENDING'
-                                ? 'var(--color-primary-active)'
-                                : task.status === 'FAILED'
-                                  ? 'var(--color-error)'
-                                  : 'var(--color-neutral)'
-            }}
-          >
-            {task.frequency !== 'ONCE'
-              ? task.frequency === 'DAILY' && task.weekday_only
-                ? 'WEEKDAYS'
-                : task.frequency
-              : task.status === 'PARTIAL_SUCCESS'
-                ? 'PARTIAL SUCCESS'
-                : task.status === 'NO_RESULT'
-                  ? 'NO RESULT'
-                  : task.status === 'PENDING'
-                    ? runStage === 'STARTING' || isLocalStarting
-                      ? 'STARTING'
-                      : 'QUEUED'
-                    : task.status}
-          </span>
+          <span className={badgeClassName}>{badgeLabel}</span>
           {task.silent_if_no_result && (
             <span
-              style={{
-                padding: '0.2rem 0.55rem',
-                borderRadius: '999px',
-                fontSize: '0.68rem',
-                fontWeight: 600,
-                backgroundColor: 'var(--color-bg-alt)',
-                color: 'var(--color-text-muted)',
-                border: '1px solid var(--color-border)',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.25rem',
-                whiteSpace: 'nowrap'
-              }}
+              className="meta-pill"
               title="Silent on NO_RESULT: Telegram notification is skipped if 0 matching results are found"
             >
               <BellOff size={11} /> Silent on No Result
@@ -339,19 +302,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
           )}
           {Boolean(task.max_history_runs) && (
             <span
-              style={{
-                padding: '0.2rem 0.55rem',
-                borderRadius: '999px',
-                fontSize: '0.68rem',
-                fontWeight: 600,
-                backgroundColor: 'var(--color-bg-alt)',
-                color: 'var(--color-text-muted)',
-                border: '1px solid var(--color-border)',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.25rem',
-                whiteSpace: 'nowrap'
-              }}
+              className="meta-pill"
               title={`Keep latest ${task.max_history_runs} runs: older runs and log files are purged automatically`}
             >
               <History size={11} /> Keep {task.max_history_runs} runs
@@ -368,8 +319,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
           {task.frequency !== 'ONCE' && (
             <>
               <button
-                className="secondary"
-                style={{ fontSize: '0.75rem', padding: '0.35rem 0.75rem', borderRadius: '6px' }}
+                className="secondary btn-sm"
                 onClick={(e) => {
                   e.stopPropagation();
                   setShowScheduleModal(true);
@@ -386,18 +336,8 @@ export const TaskItem: React.FC<TaskItemProps> = ({
 
                 return (
                   <button
-                    className="secondary"
+                    className="secondary btn-sm"
                     disabled={isBusy}
-                    style={{
-                      fontSize: '0.75rem',
-                      padding: '0.35rem 0.75rem',
-                      borderRadius: '6px',
-                      opacity: isBusy ? 0.7 : 1,
-                      cursor: isBusy ? 'not-allowed' : 'pointer',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '0.35rem'
-                    }}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (!isBusy) {
@@ -417,7 +357,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
                   >
                     {isStarting ? (
                       <>
-                        <span className="spinner" style={{ width: 11, height: 11, borderWidth: '2px' }}></span>
+                        <span className="spinner spinner--sm"></span>
                         <span>Starting task...</span>
                       </>
                     ) : isQueued ? (
@@ -427,7 +367,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
                       </>
                     ) : isRunning ? (
                       <>
-                        <span className="spinner" style={{ width: 11, height: 11, borderWidth: '2px' }}></span>
+                        <span className="spinner spinner--sm"></span>
                         <span>Task running...</span>
                       </>
                     ) : (
@@ -444,18 +384,8 @@ export const TaskItem: React.FC<TaskItemProps> = ({
           {(task.status === 'FAILED' || task.status === 'CANCELLED' || task.status === 'NO_RESULT') &&
             task.frequency === 'ONCE' && (
               <button
-                className="primary"
+                className="primary btn-sm"
                 disabled={isLocalRetrying}
-                style={{
-                  fontSize: '0.75rem',
-                  padding: '0.35rem 0.75rem',
-                  borderRadius: '6px',
-                  opacity: isLocalRetrying ? 0.7 : 1,
-                  cursor: isLocalRetrying ? 'not-allowed' : 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '0.35rem'
-                }}
                 onClick={(e) => {
                   e.stopPropagation();
                   if (!isLocalRetrying) {
@@ -467,7 +397,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
               >
                 {isLocalRetrying ? (
                   <>
-                    <span className="spinner" style={{ width: 11, height: 11, borderWidth: '2px' }}></span>
+                    <span className="spinner spinner--sm"></span>
                     <span>Starting task...</span>
                   </>
                 ) : (
@@ -483,15 +413,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
             task.status === 'PARTIAL_SUCCESS' ||
             task.status === 'NO_RESULT') && (
             <button
-              className="secondary"
-              style={{
-                fontSize: '0.75rem',
-                padding: '0.35rem 0.75rem',
-                borderRadius: '6px',
-                borderColor: copied ? 'var(--color-success)' : undefined,
-                color: copied ? 'var(--color-success)' : undefined,
-                background: copied ? 'var(--color-success-bg)' : undefined
-              }}
+              className={`secondary btn-sm${copied ? ' is-copied' : ''}`}
               onClick={handleCopy}
             >
               {copied ? <Check size={12} /> : <Copy size={12} />}
@@ -500,8 +422,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
           )}
           {task.status === 'RUNNING' && (
             <button
-              className="danger"
-              style={{ fontSize: '0.75rem', padding: '0.35rem 0.75rem', borderRadius: '6px' }}
+              className="danger btn-sm"
               onClick={(e) => {
                 e.stopPropagation();
                 onCancel(task.id);
@@ -511,28 +432,12 @@ export const TaskItem: React.FC<TaskItemProps> = ({
             </button>
           )}
           <button
-            className="secondary"
-            style={{
-              fontSize: '0.75rem',
-              padding: '0.35rem 0.6rem',
-              borderRadius: '6px',
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center'
-            }}
+            className="secondary btn-sm btn-sm--icon hover-danger"
             onClick={(e) => {
               e.stopPropagation();
               onDelete(task.id, task.status !== 'RUNNING');
             }}
             title="Delete Task"
-            onMouseEnter={(e) => {
-              e.currentTarget.style.color = 'var(--color-error)';
-              e.currentTarget.style.borderColor = 'rgba(220, 38, 38, 0.4)';
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.color = '';
-              e.currentTarget.style.borderColor = '';
-            }}
           >
             <Trash2 size={12} />
           </button>
@@ -540,52 +445,20 @@ export const TaskItem: React.FC<TaskItemProps> = ({
       </div>
 
       {/* Context Badges & Add Context Button */}
-      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.75rem' }}>
-        <span
-          style={{
-            fontSize: '0.75rem',
-            color: 'var(--color-text-muted)',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '0.3rem',
-            fontWeight: 600
-          }}
-        >
+      <div className="chip-row">
+        <span className="chip-row-label">
           <BookOpen size={12} color="var(--color-primary)" /> Context:
         </span>
         {task.contexts && task.contexts.length > 0 ? (
           task.contexts.map((ctx) => (
-            <span
-              key={ctx.id}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.3rem',
-                padding: '0.15rem 0.55rem',
-                borderRadius: '999px',
-                fontSize: '0.72rem',
-                fontWeight: 600,
-                backgroundColor: 'var(--color-primary-soft)',
-                color: 'var(--color-primary-active)',
-                border: '1px solid var(--color-primary-border)'
-              }}
-            >
+            <span key={ctx.id} className="chip">
               {ctx.name}
               {canEditContext && (
                 <button
+                  className="chip-remove"
                   onClick={(e) => {
                     e.stopPropagation();
                     handleRemoveContext(ctx.id);
-                  }}
-                  style={{
-                    background: 'none',
-                    border: 'none',
-                    color: 'var(--color-primary)',
-                    cursor: 'pointer',
-                    padding: '1px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    borderRadius: '50%'
                   }}
                   title="Remove context from task"
                 >
@@ -595,25 +468,15 @@ export const TaskItem: React.FC<TaskItemProps> = ({
             </span>
           ))
         ) : (
-          <span style={{ fontSize: '0.72rem', color: 'var(--color-text-light)', fontStyle: 'italic' }}>None</span>
+          <span className="chip-empty">None</span>
         )}
 
         {canEditContext && (
           <button
-            className="secondary"
+            className="secondary chip-add"
             onClick={(e) => {
               e.stopPropagation();
               setShowContextModal(true);
-            }}
-            style={{
-              padding: '0.15rem 0.55rem',
-              fontSize: '0.72rem',
-              borderRadius: '999px',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '0.2rem',
-              cursor: 'pointer',
-              marginLeft: '0.2rem'
             }}
             title="Add context to this task"
           >
@@ -633,57 +496,22 @@ export const TaskItem: React.FC<TaskItemProps> = ({
       </div>
 
       {/* Time Stamp and Expandable Toggle */}
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '0.5rem'
-        }}
-      >
-        <span
-          style={{
-            fontSize: '0.75rem',
-            color: 'var(--color-text-muted)',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '0.4rem',
-            flexWrap: 'wrap'
-          }}
-        >
+      <div className="task-footer">
+        <span className="task-timestamp">
           {task.frequency !== 'ONCE' ? <Clock size={12} /> : <CalendarDays size={12} />}
           {task.frequency !== 'ONCE'
             ? `${formatSchedule(task)} ${tzAbbreviation}`
             : task.status === 'RUNNING'
               ? `Started: ${toLocalDate(task.started_at).toLocaleTimeString()} ${tzAbbreviation}`
               : task.status === 'PENDING'
-                ? `${runStage === 'STARTING' || isLocalStarting ? 'Starting' : 'Queued at'}: ${toLocalDate(task.created_at).toLocaleTimeString()} ${tzAbbreviation}`
+                ? `${isStartingNow ? 'Starting' : 'Queued at'}: ${toLocalDate(task.created_at).toLocaleTimeString()} ${tzAbbreviation}`
                 : task.status === 'CANCELLED'
                   ? `Cancelled at: ${toLocalDate(task.updated_at).toLocaleTimeString()} ${tzAbbreviation}`
                   : `Last Run: ${toLocalDate(task.updated_at).toLocaleString()} ${tzAbbreviation}`}
         </span>
 
         {hasOutput && (
-          <button
-            style={{
-              background: 'none',
-              border: 'none',
-              padding: '4px 8px',
-              fontSize: '0.75rem',
-              color: 'var(--color-info)',
-              fontWeight: 600,
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.2rem',
-              borderRadius: '4px',
-              transition: 'color 0.2s'
-            }}
-            onClick={() => setIsExpanded(!isExpanded)}
-            onMouseEnter={(e) => (e.currentTarget.style.color = 'var(--color-primary)')}
-            onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--color-info)')}
-          >
+          <button className="link-button" onClick={() => setIsExpanded(!isExpanded)}>
             {isExpanded ? (
               <>
                 Hide Result <ChevronUp size={12} />
@@ -699,19 +527,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
 
       {/* Collapsible output display with custom markdown renderer */}
       {isExpanded && hasOutput && (
-        <div
-          className="output-container"
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            marginTop: '1rem',
-            padding: '1.25rem',
-            background: 'var(--color-bg-alt)',
-            borderRadius: '8px',
-            border: '1px solid var(--color-border)',
-            borderLeft: '4px solid var(--color-brand)',
-            animation: 'slideDown 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards'
-          }}
-        >
+        <div className="output-container" onClick={(e) => e.stopPropagation()}>
           {mapAlerts && mapAlerts.length > 0 && (
             <WsdotMap alerts={mapAlerts} />
           )}
@@ -724,13 +540,6 @@ export const TaskItem: React.FC<TaskItemProps> = ({
                 target.setAttribute('target', '_blank');
                 target.setAttribute('rel', 'noopener noreferrer');
               }
-            }}
-            style={{
-              fontSize: '0.95rem',
-              lineHeight: 1.6,
-              color: 'var(--color-text-body)',
-              wordBreak: 'break-word',
-              overflowWrap: 'break-word'
             }}
             dangerouslySetInnerHTML={{ __html: parsedHtml }}
           />

@@ -85,50 +85,18 @@ export const TaskForm: React.FC<TaskFormProps> = ({ onTaskCreated }) => {
       />
 
       {/* Context Attachment Section */}
-      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '1.25rem' }}>
-        <span
-          style={{
-            fontSize: '0.8rem',
-            color: 'var(--color-text-muted)',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '0.35rem',
-            fontWeight: 600
-          }}
-        >
+      <div className="chip-row chip-row--md">
+        <span className="chip-row-label">
           <BookOpen size={14} color="var(--color-primary)" /> Attached Contexts:
         </span>
 
         {selectedContexts.map((ctx) => (
-          <span
-            key={ctx.id}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '0.35rem',
-              padding: '0.25rem 0.65rem',
-              borderRadius: '999px',
-              fontSize: '0.75rem',
-              fontWeight: 600,
-              backgroundColor: 'var(--color-primary-soft)',
-              color: 'var(--color-primary-active)',
-              border: '1px solid var(--color-primary-border)'
-            }}
-          >
+          <span key={ctx.id} className="chip chip--md">
             {ctx.name}
             <button
               type="button"
+              className="chip-remove"
               onClick={() => removeContext(ctx.id)}
-              style={{
-                background: 'none',
-                border: 'none',
-                color: 'var(--color-primary)',
-                cursor: 'pointer',
-                padding: '1px',
-                display: 'flex',
-                alignItems: 'center',
-                borderRadius: '50%'
-              }}
               title="Remove context"
             >
               <X size={12} />
@@ -138,16 +106,8 @@ export const TaskForm: React.FC<TaskFormProps> = ({ onTaskCreated }) => {
 
         <button
           type="button"
-          className="secondary"
+          className="secondary chip-add chip--md"
           onClick={() => setShowContextModal(true)}
-          style={{
-            padding: '0.25rem 0.65rem',
-            fontSize: '0.75rem',
-            borderRadius: '999px',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '0.25rem'
-          }}
         >
           <Plus size={12} /> Add Context
         </button>
