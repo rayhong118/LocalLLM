@@ -75,7 +75,8 @@ $serverRoot = $llmUrl.TrimEnd('/') -replace '/v1$', ''
 $modelsUrl = "$($llmUrl.TrimEnd('/'))/models"
 $connected = $false
 
-for ($attempt = 1; $attempt -le 3; $attempt++) {
+$maxConnectAttempts = if ($lmProc) { 3 } else { 15 }
+for ($attempt = 1; $attempt -le $maxConnectAttempts; $attempt++) {
     try {
         $response = Invoke-RestMethod -Uri $modelsUrl -Method Get -TimeoutSec 3 -ErrorAction Stop
         Write-Host "  [OK] Connected to LM Studio at $llmUrl" -ForegroundColor Green
@@ -83,7 +84,7 @@ for ($attempt = 1; $attempt -le 3; $attempt++) {
         break
     }
     catch {
-        if ($attempt -lt 3 -and -not $lmProc) {
+        if ($attempt -lt $maxConnectAttempts) {
             Start-Sleep -Seconds 2
         }
     }
@@ -100,10 +101,26 @@ else {
     $ctxLength = if ($env:CONTEXT_WINDOW) { [int]$env:CONTEXT_WINDOW } else { 32768 }
 
     try {
-        # Query LM Studio v0 API for detailed model states
+        # Query LM Studio v0 API for detailed model states.
+        # On a cold start, the HTTP server often comes up before local GGUF/MLX models finish indexing,
+        # so retry briefly when Bionic/LM Studio was just launched until the target model (or model list) appears.
         $v0ModelsUrl = "$serverRoot/api/v0/models"
-        $v0Res = Invoke-RestMethod -Uri $v0ModelsUrl -Method Get -TimeoutSec 5 -ErrorAction Stop
-        $allModels = $v0Res.data
+        $maxIndexAttempts = if ($lmProc) { 1 } else { 10 }
+        $allModels = @()
+        for ($idxAttempt = 1; $idxAttempt -le $maxIndexAttempts; $idxAttempt++) {
+            $v0Res = Invoke-RestMethod -Uri $v0ModelsUrl -Method Get -TimeoutSec 5 -ErrorAction Stop
+            $allModels = @($v0Res.data)
+            $hasTarget = $allModels | Where-Object { $_.id -eq $targetModel -or $_.id -like "*$targetModel*" }
+            if ($hasTarget) {
+                break
+            }
+            if ($idxAttempt -lt $maxIndexAttempts) {
+                if ($idxAttempt -eq 1) {
+                    Write-Host "  Waiting for Bionic/LM Studio to finish indexing '$targetModel'..." -ForegroundColor Yellow
+                }
+                Start-Sleep -Seconds 2
+            }
+        }
         $loadedModel = $allModels | Where-Object { $_.state -eq "loaded" } | Select-Object -First 1
 
         $needsLoad = $true
