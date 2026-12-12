@@ -611,7 +611,9 @@ async def _llm_match_cards_for_category(
                     continue
 
             except Exception as e:
-                logger.error(f"[_llm_match_cards_for_category] Error on chunk {chunk_idx + 1}: {e}")
+                err_desc = f"{type(e).__name__}: {e}" if str(e).strip() else type(e).__name__
+                logger.error(f"[_llm_match_cards_for_category] Error on chunk {chunk_idx + 1}: {err_desc}")
+                _log_to_file(log_path, f"PRE-FLIGHT LLM CHUNK {chunk_idx + 1} ERROR ({category or 'General'}): {err_desc}")
                 continue
 
     if not had_successful_call and chunks:
@@ -1006,21 +1008,24 @@ class SafewayPlugin(BaseSitePlugin):
 
     def evaluate_outcome(self, result_text: str) -> Optional[str]:
         lower_res = result_text.lower()
-        # 1. Safeway summary line: "X items searched | Y clipped | Z not found"
+        # 1. Safeway summary line: "X items searched | Y clipped | ... | Z not found | W failed"
         summary_match = re.search(
-            r'(\d+)\s*(?:items?|products?)\s*searched[^\n\r]*?(\d+)\s*clipped[^\n\r]*?(?:(\d+)\s*auto-sale[^\n\r]*?)?(\d+)\s*not\s*found',
+            r'(\d+)\s*(?:items?|products?)\s*searched[^\n\r]*?(\d+)\s*clipped[^\n\r]*?(?:(\d+)\s*auto-sale[^\n\r]*?)?(\d+)\s*not\s*found(?:[^\n\r]*?(\d+)\s*failed)?',
             lower_res
         )
         if summary_match:
             clipped = int(summary_match.group(2))
             auto_sale = int(summary_match.group(3)) if summary_match.group(3) else 0
             not_found = int(summary_match.group(4))
-            
+            failed = int(summary_match.group(5)) if summary_match.group(5) else 0
+
             positives = clipped + auto_sale
-            if positives > 0 and not_found > 0:
+            if positives > 0 and (not_found > 0 or failed > 0):
                 return "PARTIAL_SUCCESS"
-            elif positives > 0 and not_found == 0:
+            elif positives > 0 and not_found == 0 and failed == 0:
                 return "SUCCESS"
+            elif positives == 0 and failed > 0:
+                return "FAILED"
             elif positives == 0 and not_found > 0:
                 return "NO_RESULT"
 

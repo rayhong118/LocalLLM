@@ -31,6 +31,24 @@ BASE_SEARCH_RSS = "https://slickdeals.net/newsearch.php"
 FRONTPAGE_RSS_URL = "https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1&hideexpired=1"
 POPULAR_RSS_URL = "https://slickdeals.net/newsearch.php?mode=popdeals&searcharea=deals&searchin=first&rss=1&hideexpired=1"
 MAX_DEAL_AGE_DAYS = 14  # Exclude deals posted more than 14 days ago
+STAGE1_TIMEOUT_SECONDS = 60.0
+STAGE2_TIMEOUT_SECONDS = 180.0
+
+# Cache Stage 1 LLM-extracted search terms by raw watchlist item string across runs
+_STAGE1_TERM_CACHE: Dict[str, str] = {}
+
+
+def _format_exc(e: Exception) -> str:
+    """Format an exception with its class name so empty-message errors (e.g. ReadTimeout) are still clear."""
+    msg = str(e).strip()
+    return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
+
+
+def _deterministic_fallback_query(item: str) -> str:
+    """Strip parenthetical constraints/specs for a cleaner fallback query when Stage 1 LLM fails."""
+    cleaned = re.sub(r'\([^)]*\)', '', item)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return cleaned or item.strip()
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -305,6 +323,38 @@ async def fetch_rss_feed(url: str, client: httpx.AsyncClient) -> str:
 # Search & Matching Logic
 # ==============================================================================
 
+async def _run_rss_search(
+    query: str,
+    client: httpx.AsyncClient,
+    max_results: int,
+    max_age_days: Optional[int],
+) -> List[Dict[str, Any]]:
+    """Run title search first, falling back to first-post search if title returns 0 items."""
+    encoded_query = httpx.URL("", params={"q": query}).query.decode("utf-8")
+
+    # 1. High precision title search
+    title_url = f"{BASE_SEARCH_RSS}?{encoded_query}&searcharea=deals&searchin=title&rss=1&hideexpired=1"
+    xml_data = await fetch_rss_feed(title_url, client)
+    deals = parse_rss_items(xml_data, max_items=max_results, max_age_days=max_age_days)
+    if deals:
+        return deals
+
+    # 2. Fallback to broad first-post search if title search returned 0 items
+    first_url = f"{BASE_SEARCH_RSS}?{encoded_query}&searcharea=deals&searchin=first&rss=1&hideexpired=1"
+    xml_data = await fetch_rss_feed(first_url, client)
+    all_broad = parse_rss_items(xml_data, max_items=15, max_age_days=max_age_days)
+
+    # Filter broad results so they actually mention the query keywords
+    tokens = [t.lower() for t in query.split() if len(t) > 1]
+    for d in all_broad:
+        d_title_lower = d["title"].lower()
+        if any(t in d_title_lower for t in tokens):
+            deals.append(d)
+            if len(deals) >= max_results:
+                break
+    return deals
+
+
 async def search_deals_for_item(
     item_query: str,
     client: httpx.AsyncClient,
@@ -314,29 +364,19 @@ async def search_deals_for_item(
 ) -> List[Dict[str, Any]]:
     """
     Search deals for a specific target item.
-    First tries searchin=title for precision, then falls back to searchin=first if needed.
-    Filters out expired threads via hideexpired=1 and recency threshold.
+    Tries the full query first; if 0 results, broadens to shorter core prefixes
+    (e.g. 'Philips sonicare C2 brushhead' -> 'Philips sonicare C2') so Stage 2 can validate.
     """
-    encoded_query = httpx.URL("", params={"q": item_query}).query.decode("utf-8")
-    
-    # 1. High precision title search
-    title_url = f"{BASE_SEARCH_RSS}?{encoded_query}&searcharea=deals&searchin=title&rss=1&hideexpired=1"
-    xml_data = await fetch_rss_feed(title_url, client)
-    deals = parse_rss_items(xml_data, max_items=max_results, max_age_days=max_age_days)
+    deals = await _run_rss_search(item_query, client, max_results, max_age_days)
 
-    # 2. Fallback to broad first-post search if title search returned 0 items
     if not deals:
-        first_url = f"{BASE_SEARCH_RSS}?{encoded_query}&searcharea=deals&searchin=first&rss=1&hideexpired=1"
-        xml_data = await fetch_rss_feed(first_url, client)
-        all_broad = parse_rss_items(xml_data, max_items=15, max_age_days=max_age_days)
-        
-        # Filter broad results so they actually mention the query keywords
-        tokens = [t.lower() for t in item_query.split() if len(t) > 1]
-        for d in all_broad:
-            d_title_lower = d["title"].lower()
-            if any(t in d_title_lower for t in tokens):
-                deals.append(d)
-                if len(deals) >= max_results:
+        words = item_query.split()
+        for prefix_len in (3, 2):
+            if len(words) > prefix_len:
+                broad_query = " ".join(words[:prefix_len])
+                deals = await _run_rss_search(broad_query, client, max_results, max_age_days)
+                if deals:
+                    _log(log_path, f"Slickdeals: Broadened '{item_query}' -> '{broad_query}' found {len(deals)} deal(s)")
                     break
 
     _log(log_path, f"Slickdeals: Found {len(deals)} active deal(s) for '{item_query}'")
@@ -361,20 +401,34 @@ async def fetch_popular_deals(client: httpx.AsyncClient, limit: int = 25) -> Lis
 
 async def extract_search_terms_with_llm(
     watchlist_items: List[str],
-    log_path: str = ""
+    log_path: str = "",
+    warnings: Optional[List[str]] = None
 ) -> Dict[str, str]:
     """
     Stage 1: Extract minimal, high-recall search terms from detailed item names.
     Temporarily omits secondary details (specs, colors, fluff) so Slickdeals keyword search can match broadly.
+    Caches resolved terms per item across runs and falls back to normalized strings on failure.
     """
     if not watchlist_items:
         return {}
+
+    resolved: Dict[str, str] = {}
+    uncached_items: List[str] = []
+    for item in watchlist_items:
+        if item in _STAGE1_TERM_CACHE:
+            resolved[item] = _STAGE1_TERM_CACHE[item]
+            _log(log_path, f"Slickdeals: Stage 1 Search Term (cached): '{item}' -> '{resolved[item]}'")
+        else:
+            uncached_items.append(item)
+
+    if not uncached_items:
+        return resolved
 
     prompt = f"""Extract concise search keywords (brand + core product or model, 2-4 words) for each item to query a deal forum.
 Omit secondary details: technical specifications (watts, Wh, mAh, voltage), storage, color, bundles, conditions, and parenthetical constraints.
 
 Items:
-{json.dumps(watchlist_items, indent=2)}
+{json.dumps(uncached_items, indent=2)}
 
 Return ONLY a valid JSON object mapping each original item string to its search query.
 Example format:
@@ -382,8 +436,10 @@ Example format:
   "original item name": "search term"
 }}
 """
+    stage1_timeout = min(float(getattr(config, "LLM_TIMEOUT", 120)), STAGE1_TIMEOUT_SECONDS)
+    fail_reason = ""
     try:
-        async with httpx.AsyncClient(timeout=float(getattr(config, "LLM_TIMEOUT", 120))) as client:
+        async with httpx.AsyncClient(timeout=stage1_timeout) as client:
             resp = await client.post(
                 f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
@@ -401,22 +457,31 @@ Example format:
                 )
                 data = json.loads(clean_json_text(raw))
                 if isinstance(data, dict):
-                    resolved = {}
-                    for item in watchlist_items:
-                        term = data.get(item) or data.get(item.strip()) or item
-                        resolved[item] = str(term).strip()
-                        _log(log_path, f"Slickdeals: Stage 1 Search Term: '{item}' -> '{resolved[item]}'")
+                    for item in uncached_items:
+                        term = str(data.get(item) or data.get(item.strip()) or _deterministic_fallback_query(item)).strip()
+                        resolved[item] = term
+                        _STAGE1_TERM_CACHE[item] = term
+                        _log(log_path, f"Slickdeals: Stage 1 Search Term: '{item}' -> '{term}'")
                     return resolved
+                fail_reason = "LLM returned non-object JSON"
+            else:
+                fail_reason = f"HTTP {resp.status_code}"
     except Exception as e:
-        _log(log_path, f"Slickdeals: Stage 1 LLM extraction fallback ({e}); using raw item names.")
+        fail_reason = _format_exc(e)
 
-    return {item: item for item in watchlist_items}
+    _log(log_path, f"Slickdeals: Stage 1 LLM extraction fallback ({fail_reason}); using normalized item names.")
+    if warnings is not None:
+        warnings.append(f"Stage 1 query optimization fell back to normalized item names ({fail_reason}).")
+    for item in uncached_items:
+        resolved[item] = _deterministic_fallback_query(item)
+    return resolved
 
 
 async def validate_candidate_deals_with_llm(
     target_item: str,
     candidates: List[Dict[str, Any]],
-    log_path: str = ""
+    log_path: str = "",
+    warnings: Optional[List[str]] = None
 ) -> List[Dict[str, Any]]:
     """
     Stage 2: Validate candidate deals against the original full item name and its details.
@@ -458,8 +523,10 @@ Respond with ONLY a JSON object in this format:
   ]
 }}
 """
+    stage2_timeout = min(float(getattr(config, "LLM_TIMEOUT", 120)), STAGE2_TIMEOUT_SECONDS)
+    fail_reason = ""
     try:
-        async with httpx.AsyncClient(timeout=float(getattr(config, "LLM_TIMEOUT", 120))) as client:
+        async with httpx.AsyncClient(timeout=stage2_timeout) as client:
             resp = await client.post(
                 f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
@@ -493,10 +560,13 @@ Respond with ONLY a JSON object in this format:
 
                 _log(log_path, f"Slickdeals: Stage 2 Validation for '{target_item}': {len(candidates)} candidate(s) -> {len(validated)} verified.")
                 return validated
+            fail_reason = f"HTTP {resp.status_code}"
     except Exception as e:
-        _log(log_path, f"Slickdeals: Stage 2 validation fallback due to {e}; retaining candidates.")
-        return candidates
+        fail_reason = _format_exc(e)
 
+    _log(log_path, f"Slickdeals: Stage 2 validation fallback due to {fail_reason}; retaining candidates.")
+    if warnings is not None:
+        warnings.append(f"Stage 2 validation fell back for '{target_item}' ({fail_reason}); unverified candidates retained.")
     return candidates
 
 
@@ -508,7 +578,8 @@ def format_deals_report(
     target_results: Dict[str, List[Dict[str, Any]]],
     frontpage_matches: List[Dict[str, Any]],
     curated_deals: Optional[List[Dict[str, Any]]] = None,
-    is_general_feed: bool = False
+    is_general_feed: bool = False,
+    warnings: Optional[List[str]] = None
 ) -> str:
     """Format the results into a markdown summary adhering to 4-tier evaluation format."""
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -568,6 +639,11 @@ def format_deals_report(
                 )
         else:
             lines.append(f"#### ⚪ {item_name}: No active deals found on Slickdeals\n")
+
+    if warnings:
+        lines.append("### ⚠️ Warnings\n")
+        for w in dict.fromkeys(warnings):
+            lines.append(f"- {w}")
 
     return "\n".join(lines)
 
@@ -635,9 +711,11 @@ class SlickdealsPlugin(BaseSitePlugin):
 
             _log(log_path, f"Slickdeals: Executing Targeted Watchlist search for {len(watchlist_items)} item(s)...")
 
+            warnings: List[str] = []
+
             # Stage 1: Extract high-recall search terms via LLM (omitting secondary details)
             _log(log_path, "Slickdeals: Stage 1 - Extracting optimized search terms via LLM...")
-            search_terms = await extract_search_terms_with_llm(watchlist_items, log_path=log_path)
+            search_terms = await extract_search_terms_with_llm(watchlist_items, log_path=log_path, warnings=warnings)
 
             # Concurrently search RSS feeds for all items using optimized search terms + fetch frontpage
             search_tasks = [
@@ -653,7 +731,7 @@ class SlickdealsPlugin(BaseSitePlugin):
             # Stage 2: Validate candidate deals against full target item details via LLM
             _log(log_path, "Slickdeals: Stage 2 - Validating candidates against item details via LLM...")
             val_tasks = [
-                validate_candidate_deals_with_llm(item, deals, log_path=log_path)
+                validate_candidate_deals_with_llm(item, deals, log_path=log_path, warnings=warnings)
                 for item, deals in zip(watchlist_items, item_deals_list)
             ]
             validated_deals_list = await asyncio.gather(*val_tasks)
@@ -674,7 +752,7 @@ class SlickdealsPlugin(BaseSitePlugin):
             frontpage_matches: List[Dict[str, Any]] = []
             if frontpage_candidates:
                 fp_val_tasks = [
-                    validate_candidate_deals_with_llm(target_item, [deal], log_path=log_path)
+                    validate_candidate_deals_with_llm(target_item, [deal], log_path=log_path, warnings=warnings)
                     for target_item, deal in frontpage_candidates
                 ]
                 fp_val_results = await asyncio.gather(*fp_val_tasks)
@@ -684,27 +762,28 @@ class SlickdealsPlugin(BaseSitePlugin):
 
             elapsed = (datetime.now() - start_time).total_seconds()
             _log(log_path, f"Slickdeals: Watchlist search completed in {elapsed:.2f}s.")
-            return format_deals_report(target_results, frontpage_matches, is_general_feed=False)
+            return format_deals_report(target_results, frontpage_matches, is_general_feed=False, warnings=warnings)
 
     def evaluate_outcome(self, result_text: str) -> Optional[str]:
         """
         Deterministically evaluates outcome based on summary line:
         'X items searched | Y deals found | Z not found'
         """
+        has_warnings = "### ⚠️ Warnings" in result_text
         match = re.search(r'(\d+)\s+items\s+searched\s+\|\s+(\d+)\s+deals\s+found\s+\|\s+(\d+)\s+not\s+found', result_text)
         if match:
             searched = int(match.group(1))
             found = int(match.group(2))
             not_found = int(match.group(3))
 
-            if searched > 0 and found == searched and not_found == 0:
+            if searched > 0 and found == searched and not_found == 0 and not has_warnings:
                 return "SUCCESS"
             elif found > 0:
                 return "PARTIAL_SUCCESS"
             elif found == 0:
-                return "NO_RESULT"
+                return "FAILED" if has_warnings else "NO_RESULT"
 
         if "No active deals found" in result_text and "deals found" not in result_text:
-            return "NO_RESULT"
+            return "FAILED" if has_warnings else "NO_RESULT"
 
         return None
