@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 import {
   Trash2,
   Play,
@@ -22,6 +23,32 @@ import { Task, Context, TaskFrequency } from '../store';
 import { ContextSelectModal } from './ContextSelectModal';
 import { EditScheduleModal } from './EditScheduleModal';
 import { WsdotMap, WsdotMapAlertItem } from './WsdotMap';
+import { apiUrl } from '../api';
+
+const escapeHtmlAttr = (str: string): string =>
+  str
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+const sanitizeHref = (rawHref: string): string | null => {
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('#') || trimmed.startsWith('/')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:') {
+      return trimmed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+};
 
 // Configure marked to open all output markdown links in a new tab
 marked.use({
@@ -41,8 +68,14 @@ marked.use({
         linkText = text || href;
       }
 
-      const titleAttr = titleStr ? ` title="${titleStr}"` : '';
-      return `<a href="${href}" target="_blank" rel="noopener noreferrer"${titleAttr}>${linkText}</a>`;
+      const safeHref = sanitizeHref(href);
+      if (!safeHref) {
+        return linkText;
+      }
+
+      const escapedHref = escapeHtmlAttr(safeHref);
+      const titleAttr = titleStr ? ` title="${escapeHtmlAttr(titleStr)}"` : '';
+      return `<a href="${escapedHref}" target="_blank" rel="noopener noreferrer"${titleAttr}>${linkText}</a>`;
     }
   }
 });
@@ -134,7 +167,15 @@ export const TaskItem: React.FC<TaskItemProps> = ({
   }, [isLocalStarting]);
 
   useEffect(() => {
-    if (task.status === 'RUNNING' || task.status === 'SUCCESS' || task.status === 'FAILED') {
+    if (
+      task.status === 'RUNNING' ||
+      task.status === 'SUCCESS' ||
+      task.status === 'COMPLETED' ||
+      task.status === 'PARTIAL_SUCCESS' ||
+      task.status === 'NO_RESULT' ||
+      task.status === 'FAILED' ||
+      task.status === 'CANCELLED'
+    ) {
       setIsLocalRetrying(false);
     }
   }, [task.status]);
@@ -181,7 +222,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
 
   const handleRemoveContext = async (contextId: number) => {
     try {
-      const res = await fetch(`http://localhost:8000/tasks/${task.id}/contexts/${contextId}`, {
+      const res = await fetch(apiUrl(`/tasks/${task.id}/contexts/${contextId}`), {
         method: 'DELETE'
       });
       if (res.ok) {
@@ -197,7 +238,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
     try {
       const currentIds = (task.contexts || []).map((c) => c.id);
       const combinedIds = Array.from(new Set([...currentIds, ...newContexts.map((c) => c.id)]));
-      const res = await fetch(`http://localhost:8000/tasks/${task.id}/contexts`, {
+      const res = await fetch(apiUrl(`/tasks/${task.id}/contexts`), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ context_ids: combinedIds })
@@ -221,7 +262,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
     silent_if_no_result?: boolean;
     max_history_runs?: number | null;
   }) => {
-    const res = await fetch(`http://localhost:8000/tasks/${task.id}`, {
+    const res = await fetch(apiUrl(`/tasks/${task.id}`), {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updatedData)
@@ -278,7 +319,8 @@ export const TaskItem: React.FC<TaskItemProps> = ({
 
   const parsedHtml = useMemo(() => {
     if (!hasOutput || !cleanMarkdown) return '';
-    return marked.parse(cleanMarkdown, { async: false, gfm: true, breaks: true }) as string;
+    const rawHtml = marked.parse(cleanMarkdown, { async: false, gfm: true, breaks: true }) as string;
+    return DOMPurify.sanitize(rawHtml, { ADD_ATTR: ['target', 'rel'] });
   }, [hasOutput, cleanMarkdown]);
 
   const canEditContext = task.frequency !== 'ONCE' || task.status === 'PENDING' || task.status === 'FAILED';
@@ -435,7 +477,7 @@ export const TaskItem: React.FC<TaskItemProps> = ({
             className="secondary btn-sm btn-sm--icon hover-danger"
             onClick={(e) => {
               e.stopPropagation();
-              onDelete(task.id, task.status !== 'RUNNING');
+              onDelete(task.id, task.status === 'RUNNING' || isRecurringRunning || runStage === 'RUNNING');
             }}
             title="Delete Task"
           >

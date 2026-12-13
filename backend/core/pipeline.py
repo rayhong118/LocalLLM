@@ -46,6 +46,11 @@ PREFLIGHT_FATAL = "PREFLIGHT_FATAL"
 NO_RESULT_TEXT = "No result extracted"
 
 
+class _TaskCancelledError(Exception):
+    """Internal control-flow signal when a task was cancelled before execution began."""
+    pass
+
+
 class AgentPipeline:
     def __init__(self, task_id: int, prompt: str):
         self.task_id = task_id
@@ -70,6 +75,13 @@ class AgentPipeline:
         try:
             await self.setup()
             await self.resolve_context()
+
+            plugin = PluginRegistry.get_plugin(self.site_key)
+            if not plugin or getattr(plugin, "requires_browser", True):
+                await self._start_browser()
+            else:
+                self.log(f"Plugin '{self.site_key}' does not require a browser; skipping Chrome startup.")
+
             self.pre_flight_data = await self.pre_flight()
             if self.pre_flight_data == PREFLIGHT_FATAL:
                 raise RuntimeError(
@@ -81,9 +93,13 @@ class AgentPipeline:
             if self.pre_flight_data:
                 self.log("Pre-flight produced complete report; skipping planner and browser agent execution loop.")
             else:
+                if not self.managed_browser:
+                    await self._start_browser()
                 await self.build_plan()
                 history = await self.execute()
             await self.evaluate(history)
+        except _TaskCancelledError:
+            self.log(f"Task #{self.task_id} was already CANCELLED; aborting pipeline cleanly.")
         except Exception as e:
             await self.handle_fatal_error(e)
         finally:
@@ -127,11 +143,13 @@ class AgentPipeline:
         if not self.task:
             raise ValueError(f"Task {self.task_id} not found in database")
 
-        self.task.status = "RUNNING"
-        self.task.started_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        self.db.commit()
+        if self.task.status == "CANCELLED":
+            raise _TaskCancelledError()
 
-        cleanup_headless_chrome()
+        if self.task.status != "RUNNING" or not self.task.started_at:
+            self.task.status = "RUNNING"
+            self.task.started_at = self.task.started_at or datetime.now(timezone.utc).replace(tzinfo=None)
+            self.db.commit()
 
         self.llm = JsonStrippingChatLMStudio(
             model=config.LLM_MODEL,
@@ -143,6 +161,8 @@ class AgentPipeline:
         )
         self.llm.log_path = self.log_path
 
+    async def _start_browser(self):
+        cleanup_headless_chrome()
         self.managed_browser = ManagedBrowser()
         if await self.managed_browser.start():
             self.log("Diagnostic: Browser initialized and reset.")
@@ -234,8 +254,9 @@ class AgentPipeline:
 
         self.log(f"\n--- PRE-FLIGHT HAND-OFF: '{self.site_key}' plugin ---")
         try:
+            browser_session = self.managed_browser.get_session() if self.managed_browser else None
             data = await plugin.run_pre_flight(
-                self.managed_browser.get_session(),
+                browser_session,
                 self.prompt,
                 self.context_str,
                 self.log_path,
@@ -243,7 +264,7 @@ class AgentPipeline:
             )
         except Exception as e:
             self.log(f"PRE-FLIGHT failure for '{self.site_key}': {e}")
-            return ""
+            return PREFLIGHT_FATAL
 
         if data:
             self.log(f"PRE-FLIGHT SUCCESS: Data injected for '{self.site_key}' plugin.")

@@ -1,21 +1,24 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useAtom } from 'jotai';
 import { tasksAtom, isLoadingTasksAtom, isInitialLoadedAtom, currentPageAtom } from './store';
 import { TaskForm } from './components/TaskForm';
 import { TaskList } from './components/TaskList';
 import { ContextManager } from './components/ContextManager';
-import { Cpu, LayoutDashboard, Settings, RefreshCw } from 'lucide-react';
+import { Cpu, LayoutDashboard, Settings, RefreshCw, AlertCircle } from 'lucide-react';
+import { apiUrl } from './api';
 
 export const App: React.FC = () => {
   const [tasks, setTasks] = useAtom(tasksAtom);
   const [isLoading, setIsLoading] = useAtom(isLoadingTasksAtom);
   const [isInitialLoaded, setIsInitialLoaded] = useAtom(isInitialLoadedAtom);
   const [currentPage, setCurrentPage] = useAtom(currentPageAtom);
+  const [sseError, setSseError] = useState<string | null>(null);
+  const [sseReconnectKey, setSseReconnectKey] = useState(0);
 
   // Setup SSE Task Stream
   useEffect(() => {
     setIsLoading(true);
-    const eventSource = new EventSource('http://localhost:8000/tasks/stream');
+    const eventSource = new EventSource(apiUrl('/tasks/stream'));
 
     eventSource.onmessage = (event) => {
       try {
@@ -23,36 +26,50 @@ export const App: React.FC = () => {
         setTasks(data);
         setIsLoading(false);
         setIsInitialLoaded(true);
+        setSseError(null);
       } catch (err) {
         console.error('Failed to parse SSE task data:', err);
         setIsLoading(false);
+        setIsInitialLoaded(true);
       }
     };
 
     eventSource.onerror = (err) => {
       console.error('Task stream SSE connection error:', err);
       setIsLoading(false);
+      setIsInitialLoaded(true);
+      setSseError('Unable to connect to the backend task stream. Make sure the backend server is running.');
     };
 
     return () => {
       eventSource.close();
     };
-  }, [setTasks, setIsLoading, setIsInitialLoaded]);
+  }, [setTasks, setIsLoading, setIsInitialLoaded, sseReconnectKey]);
 
   const fetchTasks = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch('http://localhost:8000/tasks');
+      const res = await fetch(apiUrl('/tasks'));
       if (res.ok) {
         const data = await res.json();
         setTasks(data);
+        setSseError(null);
+      } else {
+        setSseError(`Backend returned HTTP ${res.status} while loading tasks.`);
       }
     } catch (err) {
       console.error('Failed to manually fetch tasks:', err);
+      setSseError('Unable to reach the backend server. Please check that it is running and retry.');
     } finally {
       setIsLoading(false);
       setIsInitialLoaded(true);
     }
+  };
+
+  const handleRetryConnection = () => {
+    setSseError(null);
+    setSseReconnectKey((prev) => prev + 1);
+    fetchTasks();
   };
 
   return (
@@ -186,6 +203,39 @@ export const App: React.FC = () => {
             >
               <h2 style={{ fontSize: '1.35rem', fontWeight: 700 }}>Task Dashboard Queue</h2>
             </div>
+
+            {sseError && (
+              <div
+                role="alert"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '1rem',
+                  flexWrap: 'wrap',
+                  padding: '0.85rem 1.1rem',
+                  marginBottom: '1.25rem',
+                  borderRadius: '10px',
+                  background: 'var(--color-error-bg)',
+                  color: 'var(--color-error)',
+                  border: '1px solid var(--color-error)',
+                  fontSize: '0.9rem'
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                  <AlertCircle size={18} style={{ flexShrink: 0 }} />
+                  <span>{sseError}</span>
+                </div>
+                <button
+                  type="button"
+                  className="secondary btn-sm"
+                  onClick={handleRetryConnection}
+                  disabled={isLoading}
+                >
+                  <RefreshCw size={13} /> Retry Connection
+                </button>
+              </div>
+            )}
 
             {!isInitialLoaded ? (
               <div

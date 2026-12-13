@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { BookOpen, Check, Plus } from 'lucide-react';
 import { Context } from '../store';
 import { Modal } from './Modal';
+import { apiUrl } from '../api';
 
 interface ContextSelectModalProps {
   isOpen: boolean;
@@ -32,7 +33,7 @@ export const ContextSelectModal: React.FC<ContextSelectModalProps> = ({
   const fetchContexts = async () => {
     setLoading(true);
     try {
-      const res = await fetch('http://localhost:8000/contexts');
+      const res = await fetch(apiUrl('/contexts'));
       if (res.ok) {
         const data = await res.json();
         setAllContexts(data);

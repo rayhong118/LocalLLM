@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Calendar, Clock, Sparkles, BookOpen, Plus, X, BellOff, History, Play } from 'lucide-react';
 import { TaskFrequency, Context } from '../store';
 import { ContextSelectModal } from './ContextSelectModal';
+import { apiUrl } from '../api';
 
 interface TaskFormProps {
   onTaskCreated: () => void;
@@ -27,7 +28,7 @@ export const TaskForm: React.FC<TaskFormProps> = ({ onTaskCreated }) => {
 
     setLoading(true);
     try {
-      const res = await fetch('http://localhost:8000/tasks', {
+      const res = await fetch(apiUrl('/tasks'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

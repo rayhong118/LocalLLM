@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Calendar, Clock, AlertCircle, FileText, BellOff, History } from 'lucide-react';
 import { Modal } from './Modal';
 import { Task, TaskFrequency } from '../store';
@@ -33,8 +33,16 @@ export const EditScheduleModal: React.FC<EditScheduleModalProps> = ({ isOpen, on
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const prevOpenRef = useRef<boolean>(false);
+  const prevTaskIdRef = useRef<number>(task.id);
+
   useEffect(() => {
-    if (isOpen) {
+    const justOpened = isOpen && !prevOpenRef.current;
+    const taskChangedWhileOpen = isOpen && prevTaskIdRef.current !== task.id;
+    prevOpenRef.current = isOpen;
+    prevTaskIdRef.current = task.id;
+
+    if (justOpened || taskChangedWhileOpen) {
       setPrompt(task.prompt || '');
       setFrequency(task.frequency === 'ONCE' ? 'DAILY' : task.frequency);
       setHourOfDay(task.hour_of_day ?? 9);

@@ -22,39 +22,63 @@ async def smart_click(text: str, browser: BrowserSession, index: int = 0):
         index: If multiple matches exist, which one to click (0-indexed).
     """
     page = await browser.get_current_page()
+    if not page:
+        return "Failure: No active browser page"
     import json as _json
 
     result = await page.evaluate("""
     (targetText, targetIndex) => {
         const textLower = targetText.toLowerCase();
+        const isVisible = (el) => {
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+        };
+        const getDepth = (el) => {
+            let d = 0;
+            let cur = el;
+            while (cur && cur.parentElement) { d++; cur = cur.parentElement; }
+            return d;
+        };
         
         // Strategy 1: Exact visible text match
         const allElements = document.querySelectorAll('a, button, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], label, span, div');
         let matches = [];
         
         for (const el of allElements) {
-            if (el.offsetParent === null) continue;
+            if (!isVisible(el)) continue;
             const elText = (el.textContent || '').trim();
             if (elText.toLowerCase() === textLower) {
                 matches.push({el, strategy: 'exact_text'});
             }
         }
         
-        // Strategy 2: Fuzzy text match (contains)
+        // Strategy 2: Fuzzy text match (contains) — exclude container div/span with interactive children or excessive text, prefer deepest leaf
         if (matches.length <= targetIndex) {
+            const fuzzyMatches = [];
             for (const el of allElements) {
-                if (el.offsetParent === null) continue;
-                const elText = (el.textContent || '').trim().toLowerCase();
-                if (elText.includes(textLower) && !matches.some(m => m.el === el)) {
-                    matches.push({el, strategy: 'fuzzy_text'});
+                if (!isVisible(el)) continue;
+                const elText = (el.textContent || '').trim();
+                const elTextLower = elText.toLowerCase();
+                if (!elTextLower.includes(textLower) || matches.some(m => m.el === el)) continue;
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'div' || tag === 'span') {
+                    if (elText.length > 120) continue;
+                    if (el.querySelector('a, button, input, textarea, select, [role="button"], [role="link"]')) continue;
                 }
+                fuzzyMatches.push({el, strategy: 'fuzzy_text', depth: getDepth(el), len: elText.length});
+            }
+            fuzzyMatches.sort((a, b) => (b.depth - a.depth) || (a.len - b.len));
+            for (const fm of fuzzyMatches) {
+                matches.push({el: fm.el, strategy: fm.strategy});
             }
         }
         
         // Strategy 3: ARIA label match
         if (matches.length <= targetIndex) {
             for (const el of allElements) {
-                if (el.offsetParent === null) continue;
+                if (!isVisible(el)) continue;
                 const label = el.getAttribute('aria-label') || '';
                 if (label.toLowerCase().includes(textLower) && !matches.some(m => m.el === el)) {
                     matches.push({el, strategy: 'aria_label'});
@@ -66,7 +90,7 @@ async def smart_click(text: str, browser: BrowserSession, index: int = 0):
         if (matches.length <= targetIndex) {
             const inputs = document.querySelectorAll('input, textarea');
             for (const el of inputs) {
-                if (el.offsetParent === null) continue;
+                if (!isVisible(el)) continue;
                 const ph = el.getAttribute('placeholder') || '';
                 if (ph.toLowerCase().includes(textLower) && !matches.some(m => m.el === el)) {
                     matches.push({el, strategy: 'placeholder'});
@@ -101,7 +125,8 @@ async def smart_click(text: str, browser: BrowserSession, index: int = 0):
             const list = [];
             for (let i = 0; i < allElements.length; i++) {
                 const el = allElements[i];
-                if (el.offsetParent === null) continue;
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
                 
                 const rect = el.getBoundingClientRect();
                 if (rect.width === 0 || rect.height === 0) continue;
@@ -224,10 +249,30 @@ async def smart_type(label: str, text: str, browser: BrowserSession):
         text: The text to type.
     """
     page = await browser.get_current_page()
+    if not page:
+        return "Failure: No active browser page"
 
     result = await page.evaluate("""
     (labelText, inputText) => {
         const labelLower = labelText.toLowerCase();
+        const isVisible = (el) => {
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+        };
+        const setNativeValue = (el, val) => {
+            el.focus();
+            const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (setter) {
+                setter.call(el, val);
+            } else {
+                el.value = val;
+            }
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+        };
         
         // Strategy 1: Direct label with 'for' attribute
         const labels = document.querySelectorAll('label');
@@ -237,10 +282,7 @@ async def smart_type(label: str, text: str, browser: BrowserSession):
                 if (forId) {
                     const input = document.getElementById(forId);
                     if (input) {
-                        input.focus();
-                        input.value = inputText;
-                        input.dispatchEvent(new Event('input', {bubbles: true}));
-                        input.dispatchEvent(new Event('change', {bubbles: true}));
+                        setNativeValue(input, inputText);
                         return JSON.stringify({success: true, strategy: 'label_for'});
                     }
                 }
@@ -250,26 +292,20 @@ async def smart_type(label: str, text: str, browser: BrowserSession):
         // Strategy 2: Placeholder match
         const inputs = document.querySelectorAll('input, textarea');
         for (const input of inputs) {
-            if (input.offsetParent === null) continue;
+            if (!isVisible(input)) continue;
             const ph = (input.getAttribute('placeholder') || '').toLowerCase();
             if (ph.includes(labelLower)) {
-                input.focus();
-                input.value = inputText;
-                input.dispatchEvent(new Event('input', {bubbles: true}));
-                input.dispatchEvent(new Event('change', {bubbles: true}));
+                setNativeValue(input, inputText);
                 return JSON.stringify({success: true, strategy: 'placeholder'});
             }
         }
         
         // Strategy 3: ARIA label match
         for (const input of inputs) {
-            if (input.offsetParent === null) continue;
+            if (!isVisible(input)) continue;
             const aria = (input.getAttribute('aria-label') || '').toLowerCase();
             if (aria.includes(labelLower)) {
-                input.focus();
-                input.value = inputText;
-                input.dispatchEvent(new Event('input', {bubbles: true}));
-                input.dispatchEvent(new Event('change', {bubbles: true}));
+                setNativeValue(input, inputText);
                 return JSON.stringify({success: true, strategy: 'aria_label'});
             }
         }
@@ -280,10 +316,7 @@ async def smart_type(label: str, text: str, browser: BrowserSession):
                 const nextInput = lbl.parentElement?.querySelector('input, textarea') ||
                                   lbl.nextElementSibling;
                 if (nextInput && (nextInput.tagName === 'INPUT' || nextInput.tagName === 'TEXTAREA')) {
-                    nextInput.focus();
-                    nextInput.value = inputText;
-                    nextInput.dispatchEvent(new Event('input', {bubbles: true}));
-                    nextInput.dispatchEvent(new Event('change', {bubbles: true}));
+                    setNativeValue(nextInput, inputText);
                     return JSON.stringify({success: true, strategy: 'nearest_input'});
                 }
             }
@@ -307,6 +340,8 @@ async def scroll_to_text(text: str, browser: BrowserSession):
         text: The text to scroll into view.
     """
     page = await browser.get_current_page()
+    if not page:
+        return "Failure: No active browser page"
     try:
         result = await page.evaluate("""
         (targetText) => {
@@ -337,6 +372,8 @@ async def nav_to_url(url: str, verify_text: str, browser: BrowserSession):
         verify_text: Text that should appear on the page if navigation was successful.
     """
     page = await browser.get_current_page()
+    if not page:
+        return "Failure: No active browser page"
     try:
         await page.goto(url)
         await asyncio.sleep(3)  # Wait for SPA to render

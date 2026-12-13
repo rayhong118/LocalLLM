@@ -35,6 +35,83 @@ ET_TZ = ZoneInfo("America/New_York")
 # Broad market index tickers (treated as macro, not single companies)
 BROAD_MARKET_TICKERS = {"SPY", "QQQ", "DIA", "IWM", "VIX", "TLT", "DXY", "USO", "GLD"}
 
+# Known company names for common tickers to verify Finnhub /company-news relevance
+TICKER_COMPANY_NAMES: Dict[str, Tuple[str, ...]] = {
+    "AAPL": ("apple",),
+    "MSFT": ("microsoft",),
+    "NVDA": ("nvidia",),
+    "GOOGL": ("google", "alphabet"),
+    "GOOG": ("google", "alphabet"),
+    "AMZN": ("amazon",),
+    "META": ("meta", "facebook"),
+    "TSLA": ("tesla",),
+    "AMD": ("amd", "advanced micro"),
+    "INTC": ("intel",),
+    "NFLX": ("netflix",),
+    "AVGO": ("broadcom",),
+    "TSM": ("tsmc", "taiwan semiconductor"),
+    "PLTR": ("palantir",),
+    "SOFI": ("sofi",),
+    "JPM": ("jpmorgan", "jp morgan"),
+    "BAC": ("bank of america",),
+    "WMT": ("walmart",),
+    "COST": ("costco",),
+    "DIS": ("disney",),
+    "CRM": ("salesforce",),
+    "ORCL": ("oracle",),
+    "UBER": ("uber",),
+    "COIN": ("coinbase",),
+    "BRK": ("berkshire",),
+    "SPY": ("s&p 500", "spy"),
+    "QQQ": ("nasdaq", "qqq"),
+}
+
+
+def _format_exc(e: Exception) -> str:
+    msg = str(e).strip()
+    return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
+
+
+def _strip_reasoning_tags(text: str) -> str:
+    """Strip closed and unclosed reasoning/thought blocks from LLM output."""
+    if not text:
+        return ""
+    cleaned = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<thought>.*?</thought>', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<\|channel>thought.*?<channel\|>', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<think>.*', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<thought>.*', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<\|channel>thought.*', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
+def _mentions_ticker_or_company(ticker: str, headline: str, summary: str) -> bool:
+    """Return True if the headline or summary explicitly mentions the ticker or its company name."""
+    t_upper = ticker.strip().upper()
+    if not t_upper:
+        return False
+    combined = f"{headline or ''} {summary or ''}"
+    # For 1-letter tickers (e.g. F, C), require exact uppercase word or $TICKER to avoid false positives
+    if len(t_upper) == 1:
+        if re.search(rf'(?:\${re.escape(t_upper)}\b|\b{re.escape(t_upper)}\b)', combined):
+            return True
+    else:
+        if re.search(rf'\b{re.escape(t_upper)}\b', combined, re.IGNORECASE):
+            return True
+    for name in TICKER_COMPANY_NAMES.get(t_upper, ()):
+        if re.search(rf'\b{re.escape(name)}\b', combined, re.IGNORECASE):
+            return True
+    return False
+
+
+def _normalize_news_text(text: str, source: str = "") -> str:
+    """Normalize whitespace and strip trailing source suffixes (e.g. ' - Reuters' / '\\xa0Reuters')."""
+    norm = (text or "").replace("\xa0", " ").strip()
+    if source:
+        src = source.strip()
+        norm = re.sub(rf'(?:\s*[-–—|]\s*|\s+){re.escape(src)}\s*$', '', norm, flags=re.IGNORECASE).strip()
+    return re.sub(r'\s+', ' ', norm).lower()
+
 # Common English words/acronyms to ignore when extracting tickers
 TICKER_IGNORE_WORDS = {
     "I", "A", "TO", "THE", "FOR", "AND", "ON", "IN", "AT", "BY", "IS", "IT", "OF", "OR", "BE", 
@@ -224,8 +301,12 @@ async def fetch_finnhub_news(
                     if item_id and item_id not in seen_ids:
                         seen_ids.add(item_id)
                         collected_items.append(item)
+            else:
+                logger.warning(f"Finnhub general news returned HTTP {resp.status_code}")
+                _log(log_path, f"Finnhub API Warning: general news HTTP {resp.status_code}\n")
         except Exception as e:
-            logger.error(f"Error fetching Finnhub general news: {e}")
+            logger.error(f"Error fetching Finnhub general news: {_format_exc(e)}")
+            _log(log_path, f"Finnhub API Error (general news): {_format_exc(e)}\n")
 
         if tickers and start_dt and end_dt:
             from_d = start_dt.strftime("%Y-%m-%d")
@@ -236,13 +317,21 @@ async def fetch_finnhub_news(
                     resp = await client.get(f"{FINNHUB_COMPANY_NEWS_API_URL}?symbol={ticker}&from={from_d}&to={to_d}&token={api_key}")
                     if resp.status_code == 200:
                         for item in resp.json():
-                            item_id = item.get("id") or item.get("headline")
+                            headline = (item.get("headline") or "").strip()
+                            summary = (item.get("summary") or "").strip()
+                            if not _mentions_ticker_or_company(ticker, headline, summary):
+                                continue
+                            item_id = item.get("id") or headline
                             if item_id and item_id not in seen_ids:
                                 seen_ids.add(item_id)
                                 item["related"] = ticker
                                 collected_items.append(item)
+                    else:
+                        logger.warning(f"Finnhub company news for '{ticker}' returned HTTP {resp.status_code}")
+                        _log(log_path, f"Finnhub API Warning: company news '{ticker}' HTTP {resp.status_code}\n")
                 except Exception as e:
-                    logger.error(f"Error fetching Finnhub company news for '{ticker}': {e}")
+                    logger.error(f"Error fetching Finnhub company news for '{ticker}': {_format_exc(e)}")
+                    _log(log_path, f"Finnhub API Error (company news '{ticker}'): {_format_exc(e)}\n")
 
     return collected_items
 
@@ -410,7 +499,8 @@ async def select_top_significant_news(
 
     selected_macro, selected_stocks = None, None
     try:
-        async with httpx.AsyncClient(timeout=min(config.LLM_TIMEOUT, 30.0)) as client:
+        llm_timeout = min(float(getattr(config, "LLM_TIMEOUT", 120.0)), 120.0)
+        async with httpx.AsyncClient(timeout=llm_timeout) as client:
             resp = await client.post(
                 f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
@@ -434,8 +524,9 @@ async def select_top_significant_news(
                 }
                 _log(log_path, f"PreMarket Plugin: LLM selected top {len(selected_macro)} macro articles.\n")
     except Exception as e:
-        logger.warning(f"Error in LLM news selection: {e}")
-        _log(log_path, f"PreMarket Plugin: LLM news selection fallback: {e}\n")
+        err_desc = _format_exc(e)
+        logger.warning(f"Error in LLM news selection: {err_desc}")
+        _log(log_path, f"PreMarket Plugin: LLM news selection fallback: {err_desc}\n")
 
     # Fallback padding
     selected_macro = _distinct_items(selected_macro or [], macro_candidates, min(3, len(macro_candidates)))
@@ -497,7 +588,8 @@ async def generate_llm_premarket_briefing(
     )
 
     try:
-        async with httpx.AsyncClient(timeout=min(config.LLM_TIMEOUT, 20.0)) as client:
+        llm_timeout = min(float(getattr(config, "LLM_TIMEOUT", 120.0)), 120.0)
+        async with httpx.AsyncClient(timeout=llm_timeout) as client:
             resp = await client.post(
                 f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
@@ -513,13 +605,14 @@ async def generate_llm_premarket_briefing(
             )
             if resp.status_code == 200:
                 raw = (resp.json().get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-                content = re.sub(r'<think>.*?</think>', '', raw, flags=re.DOTALL).strip()
+                content = _strip_reasoning_tags(raw)
                 if content and "Market Sentiment" in content:
                     _log(log_path, "PreMarket Plugin: LLM executive briefing generated successfully.\n")
                     return content
     except Exception as e:
-        logger.warning(f"LLM briefing error: {e}")
-        _log(log_path, f"PreMarket Plugin: LLM briefing fallback: {e}\n")
+        err_desc = _format_exc(e)
+        logger.warning(f"LLM briefing error: {err_desc}")
+        _log(log_path, f"PreMarket Plugin: LLM briefing fallback: {err_desc}\n")
 
     fallback = [
         "### 🌅 Market Sentiment & Tone",
@@ -544,7 +637,9 @@ def _format_news_item(idx: int, item: Dict[str, Any]) -> List[str]:
 
     title_line = f"**{idx}. [{headline}]({url})**" if url else f"**{idx}. {headline}**"
     lines = [title_line, f"> 🕒 *{time_str}* | 🏛️ *{source}*"]
-    if summary and summary != headline and len(summary) > 20:
+    norm_sum = _normalize_news_text(summary, source)
+    norm_head = _normalize_news_text(headline, source)
+    if summary and norm_sum != norm_head and len(summary) > 20:
         clean_sum = summary if len(summary) <= 180 else summary[:177] + "..."
         lines.append(f"> {clean_sum}")
     lines.append("")
@@ -642,10 +737,25 @@ async def premarket_run_pre_flight(
         raw_news = await fetch_finnhub_news(
             api_key=finnhub_key, tickers=watchlist_tickers, start_dt=start_dt, end_dt=end_dt, log_path=log_path
         )
+        if not raw_news:
+            logger.warning("[premarket] Finnhub API returned 0 items; falling back to Google News Business RSS.")
+            _log(log_path, "PRE-FLIGHT (PREMARKET) WARNING: Finnhub API returned 0 items / failed; falling back to Google News Business RSS...\n")
+            data_source = "Google News Business RSS (Finnhub fallback)"
+            raw_news = await fetch_rss_market_news(log_path=log_path)
     else:
         data_source = "Google News Business RSS (Set FINNHUB_API_KEY in .env for official Finnhub feeds)"
         _log(log_path, "PRE-FLIGHT (PREMARKET): No FINNHUB_API_KEY found in .env. Using Google News Business RSS fallback...\n")
         raw_news = await fetch_rss_market_news(log_path=log_path)
+
+    if not raw_news:
+        err_msg = (
+            "# 📈 Pre-Market Macro Intelligence Briefing\n\n"
+            "❌ **Unable to retrieve pre-market news.** Both primary and fallback news feeds returned no data (API error).\n\n"
+            "***\n"
+            "📊 **SUMMARY:** 0 macro news items collected (API error)."
+        )
+        _log(log_path, "PRE-FLIGHT ERROR: Both Finnhub/RSS news providers returned 0 items.\n")
+        return err_msg
 
     macro_candidates, stock_candidates = classify_and_filter_news(
         raw_news, start_ts=start_ts, end_ts=end_ts, watchlist_tickers=watchlist_tickers
@@ -684,6 +794,7 @@ async def premarket_run_pre_flight(
 
 class PreMarketPlugin(BaseSitePlugin):
     description = "Overnight and morning pre-market financial news and macroeconomic wire."
+    requires_browser = False
 
     def register_actions(self, controller: Any) -> None:
         controller.action('premarket_get_news')(premarket_get_news)
@@ -695,6 +806,8 @@ class PreMarketPlugin(BaseSitePlugin):
 
     def evaluate_outcome(self, result_text: str) -> Optional[str]:
         lower_res = result_text.lower()
+        if "api error" in lower_res or "unable to retrieve pre-market news" in lower_res:
+            return "FAILED"
         news_match = re.search(r'(\d+)\s*(?:curated\s+news\s+items\s+selected|macro\s+news\s+items\s+collected|news\s+items?\s*(?:collected|found|retrieved))', lower_res)
         if news_match:
             news_found = int(news_match.group(1))

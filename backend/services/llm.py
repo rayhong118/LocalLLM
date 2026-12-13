@@ -58,7 +58,7 @@ def clean_json_text(text: str) -> str:
         return "{}"
     text = re.sub(r'<(thought|reasoning|thinking|think)>.*?(?:</\1>|$)', '', text, flags=re.IGNORECASE | re.DOTALL)
     text = re.sub(r'<\|channel\>thought.*?(?:<channel\|>|$)', '', text, flags=re.IGNORECASE | re.DOTALL)
-    text = text.replace('---<channel|>', '').replace('<channel|>', '').replace('---', '').strip()
+    text = text.replace('---<channel|>', '').replace('<channel|>', '').strip()
     if '```json' in text:
         text = text.split('```json')[-1].split('```')[0].strip()
     elif '```' in text:
@@ -179,7 +179,7 @@ async def query_llm(
             
         raw = re.sub(r'<(thought|reasoning|thinking|think)>.*?(?:</\1>|$)', '', raw, flags=re.IGNORECASE | re.DOTALL).strip()
         raw = re.sub(r'<\|channel\>thought.*?(?:<channel\|>|$)', '', raw, flags=re.IGNORECASE | re.DOTALL).strip()
-        raw = raw.replace('---<channel|>', '').replace('<channel|>', '').replace('---', '').strip()
+        raw = raw.replace('---<channel|>', '').replace('<channel|>', '').strip()
         return raw
 
 
@@ -224,6 +224,10 @@ class JsonStrippingChatLMStudio(_BaseChatModel):
                 super().__init__()
             except Exception:
                 pass
+
+        self._consecutive_failures = 0
+        self._recent_actions = []
+        self._action_repeat_count = 0
 
         if "base_url" in data:
             self.base_url = data["base_url"]
@@ -311,10 +315,8 @@ class JsonStrippingChatLMStudio(_BaseChatModel):
                 print(f"DEBUG - LLM Call Error: {e}")
                 return None
 
-        # Try strict schema first, then generic JSON mode if it fails/returns empty
+        # Call LLM (note: LM Studio rejects json_object, so fmt is not sent in payload)
         content = await call_llm(format_param)
-        if not content and format_param:
-            content = await call_llm("json")
         
         # If still empty, likely context overflow — retry with truncated messages
         if not content and len(lm_messages) > 2:
@@ -330,8 +332,6 @@ class JsonStrippingChatLMStudio(_BaseChatModel):
             orig_messages = lm_messages
             lm_messages = truncated
             content = await call_llm(format_param)
-            if not content:
-                content = await call_llm("json")
             lm_messages = orig_messages  # restore
         
         if not content:
@@ -436,7 +436,7 @@ class JsonStrippingChatLMStudio(_BaseChatModel):
         
         # 3. Strip other wrappers
         text = re.sub(r'<action>\s*([\[{].*?[\]}])\s*</action>', r'\1', text, flags=re.IGNORECASE | re.DOTALL)
-        text = text.replace('---<channel|>', '').replace('<channel|>', '').replace('---', '')
+        text = text.replace('---<channel|>', '').replace('<channel|>', '')
 
         if '```json' in text:
             text = text.split('```json')[-1].split('```')[0]
@@ -445,14 +445,14 @@ class JsonStrippingChatLMStudio(_BaseChatModel):
 
         # 4. If we found thought content, inject it — overwrite empty thinking fields too
         if thought_content and text.startswith('{'):
-            safe_thought = thought_content[:500].replace('"', "'")
+            safe_thought_json = json.dumps(thought_content[:500])
             if '"thinking"' not in text:
-                text = text.replace('{', f'{{"thinking": "{safe_thought}", ', 1)
+                text = text.replace('{', f'{{"thinking": {safe_thought_json}, ', 1)
             else:
-                # Overwrite a blank/placeholder thinking value
+                # Overwrite a blank/placeholder thinking value safely via lambda
                 text = re.sub(
                     r'"thinking"\s*:\s*"[^"]{0,20}"',
-                    f'"thinking": "{safe_thought}"',
+                    lambda _: f'"thinking": {safe_thought_json}',
                     text, count=1
                 )
 
@@ -700,7 +700,7 @@ class JsonStrippingChatLMStudio(_BaseChatModel):
         return parsed
 
     def _log_failure_trace(self, content: str):
-        log_path = getattr(self, "log_path", "format_error_trace.txt")
+        log_path = self.log_path or "format_error_trace.txt"
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"\n--- FAILED LLM OUTPUT {datetime.now()} ---\n{content}\n--- END ---\n")
 

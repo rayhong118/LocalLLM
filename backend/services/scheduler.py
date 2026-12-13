@@ -19,8 +19,16 @@ def calculate_next_run(
     day_of_month: Optional[int] = None,
     weekday_only: Optional[bool] = False
 ) -> Optional[datetime]:
+    if frequency not in ("ONCE", "DAILY", "WEEKLY", "MONTHLY"):
+        raise ValueError(f"Invalid frequency: {frequency}")
     if frequency == "ONCE" or hour is None:
         return None
+    if not (0 <= hour <= 23):
+        raise ValueError(f"hour_of_day must be between 0 and 23, got {hour}")
+    if day_of_week is not None and not (0 <= day_of_week <= 6):
+        raise ValueError(f"day_of_week must be between 0 and 6, got {day_of_week}")
+    if day_of_month is not None and not (1 <= day_of_month <= 31):
+        raise ValueError(f"day_of_month must be between 1 and 31, got {day_of_month}")
         
     now_local = datetime.now().astimezone()
     target_local = now_local.replace(hour=hour, minute=0, second=0, microsecond=0)

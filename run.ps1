@@ -1,4 +1,4 @@
-# run.ps1 — Verify LM Studio connection, sync dependencies, then run LocalLLM
+﻿# run.ps1 — Verify LM Studio connection, sync dependencies, then run LocalLLM
 
 $ErrorActionPreference = "Stop"
 
@@ -23,6 +23,9 @@ if (Test-Path $envPath) {
             $key, $val = $line.Split("=", 2)
             $key = $key.Trim()
             $val = $val.Trim()
+            if ($val.Length -ge 2 -and (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'")))) {
+                $val = $val.Substring(1, $val.Length - 2)
+            }
             [System.Environment]::SetEnvironmentVariable($key, $val, "Process")
         }
     }
@@ -32,8 +35,8 @@ Write-Host "=== LocalLLM Launcher (LM Studio) ===" -ForegroundColor Cyan
 
 # ── 1. Clean up orphaned task browser processes ─────────────────────────────────
 Write-Host "`n[1/4] Cleaning up orphaned task Chrome processes..." -ForegroundColor Yellow
-$taskChrome = Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" | Where-Object { $_.CommandLine -like "*browser_session_web*" -or $_.CommandLine -like "*--headless*" }
-if ($taskChrome) {
+$taskChrome = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" | Where-Object { $_.CommandLine -like "*browser_session_web*" })
+if ($taskChrome.Count -gt 0) {
     Write-Host "  Found $($taskChrome.Count) task Chrome process(es). Stopping..." -ForegroundColor Red
     $taskChrome | Invoke-CimMethod -MethodName Terminate | Out-Null
     Write-Host "  Task Chrome processes terminated." -ForegroundColor Green
@@ -208,15 +211,15 @@ finally {
     Write-Host ("-" * 50) -ForegroundColor DarkGray
     Write-Host "`nPerforming cleanup..." -ForegroundColor Yellow
     
-    # 1. Kill Vite
+    # 1. Kill Vite (full process tree)
     if ($viteJob -and (Get-Process -Id $viteJob.Id -ErrorAction SilentlyContinue)) {
-        Stop-Process -Id $viteJob.Id -Force
+        taskkill /F /T /PID $viteJob.Id 2>$null | Out-Null
         Write-Host "  [OK] Killed Vite dev server." -ForegroundColor Green
     }
     
     # 2. Close task Chrome browser window(s)
-    $taskChrome = Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" | Where-Object { $_.CommandLine -like "*browser_session_web*" -or $_.CommandLine -like "*--headless*" }
-    if ($taskChrome) {
+    $taskChrome = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" | Where-Object { $_.CommandLine -like "*browser_session_web*" })
+    if ($taskChrome.Count -gt 0) {
         $taskChrome | Invoke-CimMethod -MethodName Terminate | Out-Null
         Write-Host "  [OK] Closed task browser window(s)." -ForegroundColor Green
     }

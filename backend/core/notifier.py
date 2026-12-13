@@ -41,29 +41,40 @@ async def send_telegram_notification(task_id: int, prompt: str, status: str, res
         "CANCELLED": "⏹️",
     }
     status_emoji = status_emojis.get(status, "📋")
-    escaped_prompt = html.escape(prompt)
+    display_prompt = (prompt[:197].rstrip() + "...") if prompt and len(prompt) > 200 else (prompt or "")
+    escaped_prompt = html.escape(display_prompt)
 
     # 1. Strip raw data payload code blocks (e.g. wsdot-map-data) before sending to Telegram
     clean_content = re.sub(r'```(?:wsdot-map-data|[a-z0-9_-]+-data)[\s\S]*?```', '', result_content or '').strip()
 
-    # 2. Pre-truncate markdown before HTML formatting to prevent slicing tags in half
-    max_raw_len = 3200
-    is_truncated = False
-    if len(clean_content) > max_raw_len:
-        clean_content = clean_content[:max_raw_len].rstrip()
-        is_truncated = True
-
-    formatted_result = markdown_to_telegram_html(clean_content)
-    if is_truncated:
-        formatted_result += "\n\n<i>(Result truncated for Telegram...)</i>"
-
-    message = (
+    header_html = (
         f"{status_emoji} <b>Task Completion Report</b>\n"
         f"<b>Task ID:</b> {task_id}\n"
         f"<b>Prompt:</b> {escaped_prompt}\n"
         f"<b>Status:</b> {status}\n\n"
-        f"<b>Result:</b>\n{formatted_result}"
+        f"<b>Result:</b>\n"
     )
+    trunc_suffix_html = "\n\n<i>(Result truncated for Telegram...)</i>"
+    max_telegram_len = 4096
+
+    # 2. Pre-truncate markdown before HTML formatting to prevent slicing tags in half
+    #    and shrink further if HTML expansion pushes total length over 4096 chars.
+    max_raw_len = min(3200, max(0, max_telegram_len - len(header_html) - len(trunc_suffix_html)))
+    is_truncated = len(clean_content) > max_raw_len
+    snippet = clean_content[:max_raw_len].rstrip() if is_truncated else clean_content
+    formatted_result = markdown_to_telegram_html(snippet)
+
+    while len(header_html) + len(formatted_result) + (len(trunc_suffix_html) if is_truncated else 0) > max_telegram_len and snippet:
+        is_truncated = True
+        overflow = (len(header_html) + len(formatted_result) + len(trunc_suffix_html)) - max_telegram_len
+        step = max(overflow, 64)
+        snippet = snippet[:-step].rstrip() if len(snippet) > step else ""
+        formatted_result = markdown_to_telegram_html(snippet)
+
+    if is_truncated:
+        formatted_result += trunc_suffix_html
+
+    message = (header_html + formatted_result)[:max_telegram_len]
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
@@ -81,13 +92,20 @@ async def send_telegram_notification(task_id: int, prompt: str, status: str, res
             else:
                 # Fallback: If Telegram fails with 400 (e.g. unclosed HTML tag), retry sending as plain text
                 logger.warning(f"[Telegram] HTML parse failed ({resp.status_code}: {resp.text}); retrying with plain text fallback.")
-                fallback_text = (
+                fallback_header = (
                     f"{status_emoji} Task Completion Report\n"
                     f"Task ID: {task_id}\n"
-                    f"Prompt: {prompt}\n"
+                    f"Prompt: {display_prompt}\n"
                     f"Status: {status}\n\n"
-                    f"Result:\n{clean_content[:3500]}"
+                    f"Result:\n"
                 )
+                fallback_trunc = "\n\n(Result truncated for Telegram...)"
+                fallback_budget = max(0, max_telegram_len - len(fallback_header) - len(fallback_trunc))
+                if len(clean_content) > fallback_budget:
+                    fallback_body = clean_content[:fallback_budget].rstrip() + fallback_trunc
+                else:
+                    fallback_body = clean_content
+                fallback_text = (fallback_header + fallback_body)[:max_telegram_len]
                 fallback_payload = {
                     "chat_id": chat_id,
                     "text": fallback_text,

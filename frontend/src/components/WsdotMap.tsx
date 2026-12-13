@@ -30,6 +30,25 @@ interface WsdotMapProps {
   alerts: WsdotMapAlertItem[];
 }
 
+const escapeHtml = (value: unknown): string =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const hasValidCoord = (
+  coord: { lat?: unknown; lon?: unknown } | null | undefined
+): coord is { lat: number; lon: number } =>
+  Boolean(
+    coord &&
+      typeof coord.lat === 'number' &&
+      Number.isFinite(coord.lat) &&
+      typeof coord.lon === 'number' &&
+      Number.isFinite(coord.lon)
+  );
+
 export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
@@ -45,7 +64,7 @@ export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
   const corridorList = useMemo(() => {
     const set = new Set<string>();
     alerts.forEach((a) => {
-      if (a.highway) set.add(a.highway);
+      if (a && a.highway) set.add(a.highway);
     });
     return Array.from(set).sort();
   }, [alerts]);
@@ -53,9 +72,10 @@ export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
   // Filtered alerts based on selected corridor and priority
   const filteredAlerts = useMemo(() => {
     return alerts.filter((a) => {
+      if (!a || !hasValidCoord(a.start)) return false;
       if (activeCorridor !== 'ALL' && a.highway !== activeCorridor) return false;
       if (activePriority !== 'ALL') {
-        const p = a.priority.toUpperCase();
+        const p = (a.priority || '').toUpperCase();
         if (activePriority === 'HIGH' && p !== 'HIGH' && p !== 'HIGHEST') return false;
         if (activePriority === 'MEDIUM' && p !== 'MEDIUM') return false;
         if (activePriority === 'LOW' && p !== 'LOW' && p !== 'LOWEST') return false;
@@ -65,9 +85,9 @@ export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
   }, [alerts, activeCorridor, activePriority]);
 
   // Priority badge & color helper
-  const getPriorityTheme = (prio: string, category: string) => {
-    const p = prio.toUpperCase();
-    const c = category.toLowerCase();
+  const getPriorityTheme = (prio?: string, category?: string) => {
+    const p = (prio || '').toUpperCase();
+    const c = (category || '').toLowerCase();
     if (p === 'HIGHEST' || p === 'HIGH' || c.includes('closure')) {
       return {
         bg: '#dc2626', // Vivid High-Impact Crimson Red
@@ -153,10 +173,24 @@ export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
     const bounds = L.latLngBounds([]);
 
     filteredAlerts.forEach((alert) => {
+      if (!hasValidCoord(alert.start)) return;
+
+      const priorityUpper = (alert.priority || '').toUpperCase();
+      const categoryLower = (alert.category || '').toLowerCase();
       const theme = getPriorityTheme(alert.priority, alert.category);
-      const isHigh = alert.priority.toUpperCase() === 'HIGH' || alert.priority.toUpperCase() === 'HIGHEST' || alert.category.toLowerCase().includes('closure');
-      const isMedium = alert.priority.toUpperCase() === 'MEDIUM';
+      const isHigh = priorityUpper === 'HIGH' || priorityUpper === 'HIGHEST' || categoryLower.includes('closure');
+      const isMedium = priorityUpper === 'MEDIUM';
       const iconEmoji = isHigh ? '🚨' : isMedium ? '⚠️' : 'ℹ️';
+
+      const safeHighway = escapeHtml(alert.highway);
+      const safeDirection = escapeHtml(alert.direction);
+      const safePriority = escapeHtml(alert.priority || 'INFO');
+      const safeMilepost = escapeHtml(alert.milepost);
+      const safeHeadline = escapeHtml(alert.headline);
+      const safeStartTime = escapeHtml(alert.startTime);
+      const safeEndTime = escapeHtml(alert.endTime);
+      const safeLat = encodeURIComponent(String(alert.start.lat));
+      const safeLon = encodeURIComponent(String(alert.start.lon));
 
       // Create Custom High-Vis HTML Pin Icon with highway badge & pointer tip
       const iconHtml = `
@@ -164,7 +198,7 @@ export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
           ${isHigh ? `<div class="wsdot-pulse-ring" style="background: ${theme.glow};"></div>` : ''}
           <div class="wsdot-pin-body" style="background: ${theme.bg};">
             <span style="font-size: 11px; line-height: 1;">${iconEmoji}</span>
-            <span>${alert.highway}</span>
+            <span>${safeHighway}</span>
           </div>
           <div class="wsdot-pin-tip" style="border-top-color: ${theme.bg};"></div>
         </div>
@@ -184,7 +218,7 @@ export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
       const popupContent = `
         <div style="font-family: inherit; font-size: 12px; line-height: 1.4; color: #1e293b; min-width: 200px; max-width: 280px; padding: 2px;">
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px;">
-            <span style="font-weight: 700; font-size: 13px; color: #0f172a;">${alert.highway} ${alert.direction ? alert.direction : ''}</span>
+            <span style="font-weight: 700; font-size: 13px; color: #0f172a;">${safeHighway} ${safeDirection}</span>
             <span style="
               font-size: 10px;
               font-weight: 600;
@@ -192,12 +226,12 @@ export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
               border-radius: 999px;
               background-color: ${theme.bg};
               color: #ffffff;
-            ">${alert.priority}</span>
+            ">${safePriority}</span>
           </div>
-          ${alert.milepost ? `<div style="color: #64748b; font-size: 11px; margin-bottom: 4px; font-weight: 600;">📍 ${alert.milepost}</div>` : ''}
-          <div style="font-weight: 600; margin-bottom: 6px; color: #1e293b;">${alert.headline}</div>
-          <div style="font-size: 11px; color: #64748b; margin-bottom: 8px;">⏱️ ${alert.startTime} ➔ ${alert.endTime}</div>
-          <a href="https://www.google.com/maps/search/?api=1&query=${alert.start.lat},${alert.start.lon}" target="_blank" rel="noopener noreferrer" style="
+          ${safeMilepost ? `<div style="color: #64748b; font-size: 11px; margin-bottom: 4px; font-weight: 600;">📍 ${safeMilepost}</div>` : ''}
+          <div style="font-weight: 600; margin-bottom: 6px; color: #1e293b;">${safeHeadline}</div>
+          <div style="font-size: 11px; color: #64748b; margin-bottom: 8px;">⏱️ ${safeStartTime} ➔ ${safeEndTime}</div>
+          <a href="https://www.google.com/maps/search/?api=1&query=${safeLat},${safeLon}" target="_blank" rel="noopener noreferrer" style="
             display: inline-flex;
             align-items: center;
             gap: 4px;
@@ -224,7 +258,7 @@ export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
       layerGroup.addLayer(marker);
 
       // If valid end coordinates exist, draw high-visibility double-layered polyline
-      if (alert.end && (alert.end.lat !== alert.start.lat || alert.end.lon !== alert.start.lon)) {
+      if (hasValidCoord(alert.end) && (alert.end.lat !== alert.start.lat || alert.end.lon !== alert.start.lon)) {
         const endCoord = L.latLng(alert.end.lat, alert.end.lon);
         bounds.extend(endCoord);
 
@@ -263,8 +297,8 @@ export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
     if (!map || filteredAlerts.length === 0) return;
     const bounds = L.latLngBounds([]);
     filteredAlerts.forEach((a) => {
-      bounds.extend([a.start.lat, a.start.lon]);
-      if (a.end) bounds.extend([a.end.lat, a.end.lon]);
+      if (hasValidCoord(a.start)) bounds.extend([a.start.lat, a.start.lon]);
+      if (hasValidCoord(a.end)) bounds.extend([a.end.lat, a.end.lon]);
     });
     if (bounds.isValid()) {
       map.fitBounds(bounds, { padding: [35, 35], maxZoom: 14 });
@@ -518,26 +552,28 @@ export const WsdotMap: React.FC<WsdotMapProps> = ({ alerts }) => {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-            <a
-              href={`https://www.google.com/maps/search/?api=1&query=${selectedAlert.start.lat},${selectedAlert.start.lon}`}
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.25rem',
-                padding: '0.25rem 0.5rem',
-                fontSize: '0.72rem',
-                fontWeight: 600,
-                borderRadius: '6px',
-                border: '1px solid var(--color-primary-border)',
-                backgroundColor: 'var(--color-primary-soft)',
-                color: 'var(--color-primary)',
-                textDecoration: 'none'
-              }}
-            >
-              Google Maps <ExternalLink size={11} />
-            </a>
+            {hasValidCoord(selectedAlert.start) && (
+              <a
+                href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(String(selectedAlert.start.lat))},${encodeURIComponent(String(selectedAlert.start.lon))}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.25rem',
+                  padding: '0.25rem 0.5rem',
+                  fontSize: '0.72rem',
+                  fontWeight: 600,
+                  borderRadius: '6px',
+                  border: '1px solid var(--color-primary-border)',
+                  backgroundColor: 'var(--color-primary-soft)',
+                  color: 'var(--color-primary)',
+                  textDecoration: 'none'
+                }}
+              >
+                Google Maps <ExternalLink size={11} />
+              </a>
+            )}
             <button
               type="button"
               onClick={() => setSelectedAlert(null)}

@@ -18,7 +18,7 @@ class Task(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     prompt = Column(Text, nullable=False)
-    status = Column(String, default="PENDING") # PENDING, RUNNING, SUCCESS, PARTIAL_SUCCESS, NO_RESULT, FAILED, CANCELLED (legacy COMPLETED)
+    status = Column(String, default="PENDING", index=True) # PENDING, RUNNING, SUCCESS, PARTIAL_SUCCESS, NO_RESULT, FAILED, CANCELLED (legacy COMPLETED)
     
     # Scheduling fields
     frequency = Column(String, default="ONCE") # ONCE, DAILY, WEEKLY, MONTHLY
@@ -29,21 +29,21 @@ class Task(Base):
     next_run_at = Column(DateTime, nullable=True)
     started_at = Column(DateTime, nullable=True)
     
-    parent_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    parent_id = Column(Integer, ForeignKey("tasks.id"), nullable=True, index=True)
     silent_if_no_result = Column(Boolean, default=False)
     max_history_runs = Column(Integer, nullable=True)
 
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None), index=True)
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None), onupdate=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
-    outputs = relationship("Output", back_populates="task", cascade="all, delete-orphan")
+    outputs = relationship("Output", back_populates="task", cascade="all, delete-orphan", lazy="selectin")
     contexts = relationship("Context", secondary=task_contexts, backref="tasks", lazy="joined")
 
 class Output(Base):
     __tablename__ = "outputs"
 
     id = Column(Integer, primary_key=True, index=True)
-    task_id = Column(Integer, ForeignKey("tasks.id"))
+    task_id = Column(Integer, ForeignKey("tasks.id"), index=True)
     content = Column(Text)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 

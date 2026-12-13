@@ -118,6 +118,8 @@ def run_migration(
                     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN weekday_only BOOLEAN DEFAULT 0"))
                 if "silent_if_no_result" not in cols:
                     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN silent_if_no_result BOOLEAN DEFAULT 0"))
+                if "max_history_runs" not in cols:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN max_history_runs INTEGER"))
             except Exception as e:
                 logger.debug(f"Schema check note: {e}")
         conn.commit()
@@ -175,6 +177,7 @@ def run_migration(
                     started_at=t.started_at,
                     parent_id=parent_id,
                     silent_if_no_result=getattr(t, "silent_if_no_result", False),
+                    max_history_runs=getattr(t, "max_history_runs", None),
                     created_at=t.created_at,
                     updated_at=t.updated_at,
                 )
@@ -188,6 +191,7 @@ def run_migration(
                 existing.day_of_month = t.day_of_month
                 existing.weekday_only = t.weekday_only
                 existing.silent_if_no_result = getattr(t, "silent_if_no_result", False)
+                existing.max_history_runs = getattr(t, "max_history_runs", None)
                 existing.next_run_at = t.next_run_at
                 existing.started_at = t.started_at
                 existing.parent_id = parent_id

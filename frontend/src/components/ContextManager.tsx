@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { BookOpen, Plus, Trash2, Edit2, Check, Info, RefreshCw } from 'lucide-react';
 import { Context } from '../store';
+import { apiUrl } from '../api';
 
 export const ContextManager: React.FC = () => {
   const [contexts, setContexts] = useState<Context[]>([]);
@@ -16,7 +17,7 @@ export const ContextManager: React.FC = () => {
   const fetchContexts = async (isInitial = false) => {
     if (isInitial) setIsLoading(true);
     try {
-      const res = await fetch('http://localhost:8000/contexts');
+      const res = await fetch(apiUrl('/contexts'));
       if (res.ok) {
         const data = await res.json();
         setContexts(data);
@@ -37,7 +38,7 @@ export const ContextManager: React.FC = () => {
 
     setIsSaving(true);
     try {
-      const res = await fetch('http://localhost:8000/contexts', {
+      const res = await fetch(apiUrl('/contexts'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: newName, content: newContent })
@@ -70,7 +71,7 @@ export const ContextManager: React.FC = () => {
 
     setIsSaving(true);
     try {
-      const res = await fetch(`http://localhost:8000/contexts/${id}`, {
+      const res = await fetch(apiUrl(`/contexts/${id}`), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: editName, content: editContent })
@@ -89,7 +90,7 @@ export const ContextManager: React.FC = () => {
   const deleteContext = async (id: number) => {
     if (!confirm('Are you sure you want to delete this context?')) return;
     try {
-      const res = await fetch(`http://localhost:8000/contexts/${id}`, { method: 'DELETE' });
+      const res = await fetch(apiUrl(`/contexts/${id}`), { method: 'DELETE' });
       if (res.ok) {
         await fetchContexts();
       }

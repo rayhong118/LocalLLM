@@ -7,13 +7,36 @@ from playwright.async_api import async_playwright
 
 PROFILE_DIR = os.path.abspath(".browser_session_web")
 
-def cleanup():
-    """Kill Chrome processes and purge crash-inducing caches from the profile."""
-    # Kill all chrome.exe
+def _kill_session_chrome():
+    """Terminate only Chrome processes using the LocalLLM browser_session_web profile."""
     try:
-        subprocess.run('taskkill /F /IM chrome.exe /T', shell=True, capture_output=True)
+        import psutil
+        for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+            try:
+                name = (proc.info.get('name') or '').lower()
+                cmdline = ' '.join(proc.info.get('cmdline') or []).lower()
+                if 'chrome' in name and 'browser_session_web' in cmdline:
+                    proc.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        return
     except Exception:
         pass
+
+    try:
+        cmd = (
+            'Get-CimInstance Win32_Process -Filter "Name = \'chrome.exe\'" '
+            '| Where-Object { $_.CommandLine -like "*browser_session_web*" } '
+            '| Invoke-CimMethod -MethodName Terminate'
+        )
+        subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+
+def cleanup():
+    """Kill session Chrome processes and purge crash-inducing caches from the profile."""
+    _kill_session_chrome()
 
     if not os.path.exists(PROFILE_DIR):
         return
@@ -65,7 +88,7 @@ async def main():
         reset = input(f"\nReset browser profile entirely? [y/N]: ").strip().lower()
         if reset == 'y':
             print("Nuking profile...")
-            subprocess.run('taskkill /F /IM chrome.exe /T', shell=True, capture_output=True)
+            _kill_session_chrome()
             shutil.rmtree(PROFILE_DIR, ignore_errors=True)
             print("Profile deleted. Starting fresh.")
         else:

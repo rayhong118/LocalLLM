@@ -7,6 +7,7 @@ from backend.database.session import SessionLocal
 from backend.database.models import Context as DBContext
 from backend.schemas import ContextCreate, ContextSchema
 from backend.services import task_cache
+from backend.services.scheduler import reload_scheduled_tasks_cache
 
 router = APIRouter(prefix="/contexts", tags=["contexts"])
 
@@ -46,6 +47,9 @@ def delete_context(context_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Context not found")
     db.delete(db_context)
     db.commit()
+    task_cache.clear_all_completed_tasks()
+    reload_scheduled_tasks_cache(db)
+    task_cache.trigger_task_update()
     return {"message": "Context deleted successfully"}
 
 @router.put("/{context_id}", response_model=ContextSchema)
@@ -58,4 +62,7 @@ def update_context(context_id: int, context: ContextCreate, db: Session = Depend
     db_context.content = context.content
     db.commit()
     db.refresh(db_context)
+    task_cache.clear_all_completed_tasks()
+    reload_scheduled_tasks_cache(db)
+    task_cache.trigger_task_update()
     return db_context

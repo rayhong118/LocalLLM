@@ -4,32 +4,34 @@ from backend.automation.stealth import inject_stealth, cleanup_dom, inject_plan_
 
 class ManagedBrowser:
     def __init__(self):
+        browser_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--mute-audio",
+            "--disable-infobars",
+            "--disable-dev-shm-usage",
+        ]
+        if not config.IS_WINDOWS:
+            browser_args.append("--no-sandbox")
+
         self.session = BrowserSession(
             headless=config.HEADLESS,
             channel="chrome",
-            disable_security=True,
+            disable_security=False,
             minimum_wait_page_load_time=config.BROWSER_WAIT_TIME,
             wait_for_network_idle_page_load_time=config.BROWSER_WAIT_TIME,
             wait_between_actions=0.8,
             user_data_dir=".browser_session_web",
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             viewport={"width": 1280, "height": 720},
             window_size={"width": 1280, "height": 720},
             cross_origin_iframes=False,
             max_iframes=3,
             max_iframe_depth=1,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--mute-audio",
-                "--no-sandbox",
-                "--disable-infobars",
-                "--disable-dev-shm-usage",
-            ],
+            args=browser_args,
         )
 
     async def start(self):
-        await inject_stealth(self.session)
         await self.session.start()
+        await inject_stealth(self.session)
         page = await self.session.get_current_page()
         if page:
             await page.goto("about:blank")

@@ -68,10 +68,30 @@ INDEX_SYMBOL_MAP = {
 # Known ETFs and indices that do not have corporate earnings fundamentals
 FUNDS_WITHOUT_EARNINGS = {
     "^GSPC", "^IXIC", "^DJI", "^RUT", "^VIX", "^TNX",
-    "SPY", "QQQ", "DIA", "IWM", "GLD", "GLDM", "SLV", "TLT", "IEF", "SHY",
+    "SPY", "QQQ", "QQQI", "DIA", "IWM", "GLD", "GLDM", "SLV", "TLT", "IEF", "SHY",
     "USO", "UNG", "SPYI", "SCHD", "JEPI", "JEPQ", "VOO", "VTI", "VT",
     "XLK", "XLF", "XLV", "XLE", "XLY", "XLI", "XLP", "XLU", "XLB", "XLC", "XLRE"
 }
+
+RE_OCC_OPTION = re.compile(r'\b[A-Z]{1,5}\d{6}[CP]\d{8}\b')
+
+
+def _strip_reasoning_tags(text: str) -> str:
+    """Strip closed and unclosed reasoning/thought blocks from LLM output."""
+    if not text:
+        return ""
+    cleaned = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<thought>.*?</thought>', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<\|channel>thought.*?<channel\|>', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<think>.*', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<thought>.*', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<\|channel>thought.*', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
+def _format_exc(e: Exception) -> str:
+    msg = str(e).strip()
+    return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
 
 
 # ==========================================
@@ -297,7 +317,13 @@ def fetch_single_ticker_data(symbol: str) -> Dict[str, Any]:
 
     # Fetch Calendar & Fundamentals (only for corporate equities, not funds/indices)
     cal_data: Dict[str, Any] = {}
-    if mapped_sym not in FUNDS_WITHOUT_EARNINGS and not mapped_sym.startswith("^"):
+    quote_type = str(getattr(fi, 'quote_type', '') or '').upper()
+    is_non_equity = (
+        mapped_sym in FUNDS_WITHOUT_EARNINGS
+        or mapped_sym.startswith("^")
+        or quote_type in {"ETF", "INDEX", "MUTUALFUND"}
+    )
+    if not is_non_equity:
         try:
             raw_cal = ticker.calendar
             if isinstance(raw_cal, dict):
@@ -366,13 +392,17 @@ async def fetch_rss_news_for_query(query: str, max_items: int = 3) -> List[Dict[
             resp = await client.get(url)
             if resp.status_code == 200:
                 root = ET.fromstring(resp.text)
-                for item_el in root.findall(".//item")[:max_items]:
+                for item_el in root.findall(".//item"):
+                    if len(items) >= max_items:
+                        break
                     title_el = item_el.find("title")
                     link_el = item_el.find("link")
                     pub_el = item_el.find("pubDate")
                     source_el = item_el.find("source")
 
                     title = title_el.text if title_el is not None and title_el.text else "Untitled"
+                    if RE_OCC_OPTION.search(title):
+                        continue
                     link = link_el.text if link_el is not None and link_el.text else ""
                     pub_date = pub_el.text if pub_el is not None and pub_el.text else ""
                     source = source_el.text if source_el is not None and source_el.text else "Market Wire"
@@ -421,7 +451,7 @@ def analyze_near_future_catalysts(
         "macro_schedule": []
     }
 
-    today = date.today()
+    today = datetime.now(ET_TZ).date()
 
     for sym, d in watchlist_data.items():
         if d.get("error"):
@@ -443,19 +473,19 @@ def analyze_near_future_catalysts(
             if isinstance(ed, (date, datetime)):
                 ed_date = ed if isinstance(ed, date) and not isinstance(ed, datetime) else ed.date()
                 days_away = (ed_date - today).days
-                
-                eps_avg = cal.get("Earnings Average")
-                rev_avg = cal.get("Revenue Average")
-                rev_str = f"${rev_avg / 1e9:.2f}B" if rev_avg else "N/A"
-                eps_str = f"${eps_avg:.2f}" if eps_avg is not None else "N/A"
+                if 0 <= days_away <= 30:
+                    eps_avg = cal.get("Earnings Average")
+                    rev_avg = cal.get("Revenue Average")
+                    rev_str = f"${rev_avg / 1e9:.2f}B" if rev_avg else "N/A"
+                    eps_str = f"${eps_avg:.2f}" if eps_avg is not None else "N/A"
 
-                catalysts["earnings"].append({
-                    "symbol": sym,
-                    "date": ed_date.strftime("%b %d, %Y"),
-                    "days_away": days_away,
-                    "eps_est": eps_str,
-                    "rev_est": rev_str
-                })
+                    catalysts["earnings"].append({
+                        "symbol": sym,
+                        "date": ed_date.strftime("%b %d, %Y"),
+                        "days_away": days_away,
+                        "eps_est": eps_str,
+                        "rev_est": rev_str
+                    })
 
         # 2. Dividends
         if "Ex-Dividend Date" in cal and cal["Ex-Dividend Date"]:
@@ -565,7 +595,8 @@ async def generate_llm_aftermarket_briefing(
     )
 
     try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
+        llm_timeout = min(float(getattr(config, "LLM_TIMEOUT", 120.0)), 120.0)
+        async with httpx.AsyncClient(timeout=llm_timeout) as client:
             resp = await client.post(
                 f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
@@ -583,13 +614,14 @@ async def generate_llm_aftermarket_briefing(
                     content = res_json["choices"][0].get("message", {}).get("content", "").strip()
                 elif "message" in res_json:
                     content = res_json.get("message", {}).get("content", "").strip()
+                content = _strip_reasoning_tags(content)
                 if content:
                     if log_path:
                         with open(log_path, "a", encoding="utf-8") as f:
                             f.write("AfterMarket: LLM executive commentary generated successfully.\n")
                     return content
     except Exception as e:
-        logger.debug(f"[afterMarket] LLM briefing notice ({e}); using analytical deterministic briefing.")
+        logger.debug(f"[afterMarket] LLM briefing notice ({_format_exc(e)}); using analytical deterministic briefing.")
 
     # High-quality deterministic fallback briefing
     tone = "cautious" if spx_chg < -0.5 else ("bullish" if spx_chg > 0.5 else "mixed/consolidating")
@@ -651,14 +683,24 @@ def format_aftermarket_report(
             continue
 
         name = bench["name"]
-        close_p = f"${d.get('reg_close', 0):,.2f}" if d.get('reg_close') else "N/A"
+        reg_close_val = d.get('reg_close')
+        year_low_val = d.get('year_low')
+        year_high_val = d.get('year_high')
+        if sym == "^TNX":
+            close_p = f"{reg_close_val:.2f}%" if reg_close_val is not None else "N/A"
+            rng_str = f"{year_low_val:.2f}% - {year_high_val:.2f}%" if year_low_val is not None and year_high_val is not None else "N/A"
+        elif sym == "^VIX":
+            close_p = f"{reg_close_val:,.2f}" if reg_close_val is not None else "N/A"
+            rng_str = f"{year_low_val:,.2f} - {year_high_val:,.2f}" if year_low_val is not None and year_high_val is not None else "N/A"
+        else:
+            close_p = f"${reg_close_val:,.2f}" if reg_close_val is not None else "N/A"
+            rng_str = f"${year_low_val:,.0f} - ${year_high_val:,.0f}" if year_low_val is not None and year_high_val is not None else "N/A"
+
         chg_d = f"{d.get('reg_chg', 0):+,.2f}" if d.get('reg_chg') is not None else "0.00"
         pct = d.get('reg_pct', 0.0)
 
         badge = "🟢" if pct > 0.05 else ("🔴" if pct < -0.05 else "⚪")
         pct_str = f"{badge} **{pct:+.2f}%**"
-
-        rng_str = f"${d.get('year_low', 0):,.0f} - ${d.get('year_high', 0):,.0f}" if d.get('year_low') and d.get('year_high') else "N/A"
 
         sma_50 = d.get('sma_50')
         sma_status = "N/A"
@@ -816,8 +858,8 @@ def format_aftermarket_report(
 
     # Summary Line for Structured Evaluator
     lines.append("***")
-    num_indices = len(indices_data)
-    num_watchlist = len(watchlist_data) if is_watchlist_mode else 0
+    num_indices = sum(1 for d in indices_data.values() if isinstance(d, dict) and not d.get("error"))
+    num_watchlist = sum(1 for d in watchlist_data.values() if isinstance(d, dict) and not d.get("error")) if is_watchlist_mode else 0
     num_catalysts = len(catalysts.get("earnings", [])) + len(catalysts.get("breakouts", [])) + len(catalysts.get("breakdowns", []))
 
     if is_watchlist_mode:
@@ -949,6 +991,7 @@ async def aftermarket_run_pre_flight(
 
 class AfterMarketPlugin(BaseSitePlugin):
     description = "After-market daily stock report, post-market prices (yfinance), and near-term watchpoints."
+    requires_browser = False
 
     def register_actions(self, controller: Any) -> None:
         controller.action('aftermarket_daily_report')(aftermarket_daily_report)
@@ -961,7 +1004,7 @@ class AfterMarketPlugin(BaseSitePlugin):
         market_rep_match = re.search(r'daily market report generated[^\n\r]*?(\d+)\s*(?:major\s+)?indices\s+tracked', lower_res)
         if market_rep_match:
             indices_count = int(market_rep_match.group(1))
-            return "SUCCESS" if indices_count > 0 else "NO_RESULT"
+            return "SUCCESS" if indices_count > 0 else "FAILED"
         return None
 
 

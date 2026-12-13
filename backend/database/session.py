@@ -1,6 +1,6 @@
 import os
 import logging
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool, StaticPool
 from sqlalchemy.dialects import registry
@@ -74,10 +74,20 @@ def _create_database_engine():
     else:
         # Fallback to local SQLite tasks.db
         logger.info("Using local SQLite database: sqlite:///./tasks.db")
-        return create_engine(
+        local_engine = create_engine(
             "sqlite:///./tasks.db",
             connect_args={"check_same_thread": False},
         )
+
+        @event.listens_for(local_engine, "connect")
+        def _set_sqlite_pragma(dbapi_connection, connection_record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        return local_engine
 
 SQLALCHEMY_DATABASE_URL = (
     config.TURSO_DATABASE_URL

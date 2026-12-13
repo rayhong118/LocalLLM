@@ -50,6 +50,37 @@ def _log_to_file(log_path: str, msg: str):
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(msg + "\n")
 
+
+async def _eval_bool(page: Any, js: str, *args: Any) -> bool:
+    """Evaluate a JS expression and coerce browser-use's string return ('true'/'false') to bool."""
+    try:
+        res = await page.evaluate(js, *args) if args else await page.evaluate(js)
+    except Exception:
+        return False
+    if isinstance(res, bool):
+        return res
+    return str(res).strip().lower() == "true"
+
+
+async def _wait_for_page_ready(page: Any, timeout: float = 15.0, interval: float = 0.5) -> bool:
+    """Poll until document.readyState === 'complete' and document.body is present."""
+    steps = max(1, int(timeout / interval))
+    for _ in range(steps):
+        if await _eval_bool(page, "() => document.readyState === 'complete' && document.body !== null"):
+            return True
+        await asyncio.sleep(interval)
+    return False
+
+
+async def _wait_for_coupon_cards(page: Any, timeout: float = 15.0, interval: float = 0.5) -> bool:
+    """Poll until Safeway coupon cards are rendered in the DOM."""
+    steps = max(1, int(timeout / interval))
+    for _ in range(steps):
+        if await _eval_bool(page, "() => document.querySelectorAll('.coupon-card, [class*=\"coupon-card\"]').length > 0"):
+            return True
+        await asyncio.sleep(interval)
+    return False
+
 def _clean_deal_description(desc: str) -> str:
     """Strip Safeway UI noise (button labels, duplicate expiry formats) from card descriptions."""
     noise_patterns = [
@@ -144,7 +175,7 @@ async def safeway_clip_by_indices(browser: BrowserSession, indices: list[int], k
                     return JSON.stringify({{status: 'no_button', cardText, total: cards.length}});
                 }}
 
-                clipBtn.scrollIntoView({{block: 'center'}});
+                clipBtn.scrollIntoView({{block: 'center', behavior: 'instant'}});
                 const rect = clipBtn.getBoundingClientRect();
                 return JSON.stringify({{
                     status: 'ready_to_click',
@@ -202,36 +233,42 @@ async def safeway_clip_by_indices(browser: BrowserSession, indices: list[int], k
                     return isCardClipped(card) ? 'true' : 'false';
                 }}
                 """
-                verify_raw = await page.evaluate(verify_js, idx)
-                is_verified = (verify_raw == 'true' or verify_raw is True)
+                is_verified = await _eval_bool(page, verify_js, idx)
 
                 if is_verified:
                     results.append({'index': idx, 'status': 'clicked', 'cardText': card_text})
                     logger.info(f"[safeway_clip_by_indices] ✅ Clipped and VERIFIED card {idx}")
                 else:
                     await asyncio.sleep(1.5)
-                    verify_raw2 = await page.evaluate(verify_js, idx)
-                    if verify_raw2 == 'true' or verify_raw2 is True:
+                    if await _eval_bool(page, verify_js, idx):
                         results.append({'index': idx, 'status': 'clicked', 'cardText': card_text})
                         logger.info(f"[safeway_clip_by_indices] ✅ Clipped and VERIFIED card {idx} on retry")
                     else:
-                        results.append({'index': idx, 'status': 'clicked', 'cardText': card_text})
-                        logger.warning(f"[safeway_clip_by_indices] ⚠️ Clicked card {idx} but could not verify.")
+                        results.append({'index': idx, 'status': 'unverified', 'cardText': card_text})
+                        logger.warning(f"[safeway_clip_by_indices] ⚠️ Clicked card {idx} but could not verify clipped state.")
             else:
                 results.append({'index': idx, 'status': status, 'cardText': card_text})
 
         clipped = [r for r in results if r['status'] == 'clicked']
         already = [r for r in results if r['status'] == 'already_clipped']
         no_btn = [r for r in results if r['status'] == 'no_button']
+        unverified = [r for r in results if r['status'] == 'unverified']
 
         summary_parts = []
         if clipped: summary_parts.append(f"Clipped {len(clipped)} coupon(s)")
         if already: summary_parts.append(f"{len(already)} already clipped")
         if no_btn: summary_parts.append(f"{len(no_btn)} had no clip button (auto sale)")
+        if unverified: summary_parts.append(f"{len(unverified)} unverified")
 
         detail_lines = []
         for r in results:
-            status_label = {'clicked': '✅ CLIPPED', 'already_clipped': '⏭️ ALREADY', 'no_button': '➖ NO BUTTON', 'out_of_bounds': '⚠️ INVALID INDEX'}
+            status_label = {
+                'clicked': '✅ CLIPPED',
+                'already_clipped': '⏭️ ALREADY',
+                'no_button': '➖ NO BUTTON',
+                'unverified': '⚠️ UNVERIFIED',
+                'out_of_bounds': '⚠️ INVALID INDEX',
+            }
             detail_lines.append(f"  Card {r['index']}: {status_label.get(r['status'], r['status'])} - {r.get('cardText', '')}")
 
         summary = f"Summary: {', '.join(summary_parts)} (for '{keyword}')."
@@ -465,11 +502,11 @@ async def safeway_get_categories(browser: BrowserSession) -> list[str]:
         logger.info("[safeway_get_categories] Fetching sidebar category filters...")
         categories = []
         for attempt in range(4):
-            try:
-                await page.wait_for_selector('[class*="filter"], [class*="sidebar"]', timeout=3000)
-            except Exception:
-                pass
-            await asyncio.sleep(1.0)
+            for _ in range(6):
+                if await _eval_bool(page, "() => document.querySelectorAll('[class*=\"filter\"], [class*=\"sidebar\"]').length > 0"):
+                    break
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(0.5)
 
             categories_raw = await page.evaluate("""
             () => {
@@ -521,7 +558,8 @@ async def _llm_match_cards_for_category(
     card_texts: list[str], 
     target_items: list[str], 
     category: str = "", 
-    log_path: str = ""
+    log_path: str = "",
+    stats: Optional[dict] = None
 ) -> dict[str, list[int]] | None:
     """Use the local LLM to match card product titles against all target items in batches of 25."""
     if not card_texts or not target_items:
@@ -553,6 +591,7 @@ async def _llm_match_cards_for_category(
 
     all_matches_by_item = {item: [] for item in target_items}
     had_successful_call = False
+    failed_chunks = 0
 
     async with httpx.AsyncClient() as client:
         for chunk_idx, indices in enumerate(chunks):
@@ -577,6 +616,7 @@ async def _llm_match_cards_for_category(
                 )
 
                 if resp.status_code != 200:
+                    failed_chunks += 1
                     logger.error(f"[_llm_match_cards_for_category] HTTP {resp.status_code} on chunk {chunk_idx + 1}/{len(chunks)}")
                     continue
 
@@ -593,6 +633,7 @@ async def _llm_match_cards_for_category(
                     raw = resp_json.get("message", {}).get("content", "")
 
                 if not raw or not raw.strip():
+                    failed_chunks += 1
                     continue
 
                 try:
@@ -607,18 +648,30 @@ async def _llm_match_cards_for_category(
                                     all_matches_by_item[item].extend(item_indices)
                                     break
                 except json.JSONDecodeError as je:
+                    failed_chunks += 1
                     logger.warning(f"[_llm_match_cards_for_category] JSON decode error: {je}")
                     continue
 
             except Exception as e:
+                failed_chunks += 1
                 err_desc = f"{type(e).__name__}: {e}" if str(e).strip() else type(e).__name__
                 logger.error(f"[_llm_match_cards_for_category] Error on chunk {chunk_idx + 1}: {err_desc}")
                 _log_to_file(log_path, f"PRE-FLIGHT LLM CHUNK {chunk_idx + 1} ERROR ({category or 'General'}): {err_desc}")
                 continue
 
+    if stats is not None:
+        stats["failed_chunks"] = failed_chunks
+        stats["total_chunks"] = len(chunks)
+
     if not had_successful_call and chunks:
         _log_to_file(log_path, f"PRE-FLIGHT LLM MATCH FAILED: All chunk calls failed in '{category}'")
         return None
+
+    if failed_chunks > 0:
+        _log_to_file(
+            log_path,
+            f"PRE-FLIGHT LLM MATCH PARTIAL FAILURE: {failed_chunks}/{len(chunks)} chunk(s) failed in '{category or 'General'}'"
+        )
 
     for item in target_items:
         all_matches_by_item[item] = list(dict.fromkeys(all_matches_by_item[item]))
@@ -644,17 +697,8 @@ async def safeway_run_pre_flight(browser: BrowserSession, prompt: str, context_s
         _log_to_file(log_path, f"\n--- PRE-FLIGHT (Safeway): Navigating to {target_url} ---")
         page = await browser.get_current_page()
         await page.goto(target_url)
-        try:
-            await page.wait_for_load_state("networkidle", timeout=20000)
-        except Exception:
-            pass
-
-        # Dynamic poll for cards or filters to appear (up to 8s, breaks as soon as rendered)
-        for _ in range(16):
-            has_cards = await page.evaluate("() => document.querySelectorAll('.coupon-card, [class*=\"coupon-card\"]').length > 0")
-            if has_cards:
-                break
-            await asyncio.sleep(0.5)
+        await _wait_for_page_ready(page, timeout=15.0, interval=0.5)
+        await _wait_for_coupon_cards(page, timeout=15.0, interval=0.5)
 
         # 1.5 Check sign-in status
         session_signed_in = True
@@ -662,6 +706,7 @@ async def safeway_run_pre_flight(browser: BrowserSession, prompt: str, context_s
             page_state_raw = await page.evaluate("""
             () => {
                 const url = window.location.href;
+                if (!document.body) return JSON.stringify({ url, signedIn: true });
                 const bodyText = (document.body.innerText || '').trim().substring(0, 500);
                 const urlLower = url.toLowerCase();
                 let signedIn = true;
@@ -780,14 +825,8 @@ async def safeway_run_pre_flight(browser: BrowserSession, prompt: str, context_s
                 if not is_first_category:
                     _log_to_file(log_path, f"PRE-FLIGHT: Resetting page before applying '{category}' filter...")
                     await page.goto(target_url)
-                    try:
-                        await page.wait_for_load_state("networkidle", timeout=15000)
-                    except Exception:
-                        pass
-                    for _ in range(10):
-                        if await page.evaluate("() => document.querySelectorAll('.coupon-card, [class*=\"coupon-card\"]').length > 0"):
-                            break
-                        await asyncio.sleep(0.5)
+                    await _wait_for_page_ready(page, timeout=15.0, interval=0.5)
+                    await _wait_for_coupon_cards(page, timeout=15.0, interval=0.5)
 
                 _log_to_file(log_path, f"PRE-FLIGHT: Applying category filter '{category}' for items: {cat_items}...")
                 filter_result = await safeway_filter_category(category, browser)
@@ -805,15 +844,16 @@ async def safeway_run_pre_flight(browser: BrowserSession, prompt: str, context_s
 
                 # Click "Show More" / "Load More" to load deals
                 for _ in range(5):
-                    show_more_clicked = await page.evaluate("""
+                    show_more_clicked = await _eval_bool(page, """
                     () => {
                         const mainArea = document.querySelector('main, [role="main"], #main-content') || document.body;
+                        if (!mainArea) return false;
                         const candidates = Array.from(mainArea.querySelectorAll('button, a, [role="button"]'))
                             .filter(el => el.offsetParent !== null && !el.closest('[class*="coupon-card"], [class*="card"], [class*="sidebar"], [class*="filter"], nav, footer'));
                         for (const el of candidates) {
                             const text = (el.textContent || '').trim().toLowerCase();
                             if (text === 'show more' || text === 'load more' || text === 'load more deals' || text === 'see more deals') {
-                                el.scrollIntoView({block: 'center'});
+                                el.scrollIntoView({block: 'center', behavior: 'instant'});
                                 el.click();
                                 return true;
                             }
@@ -878,11 +918,13 @@ async def safeway_run_pre_flight(browser: BrowserSession, prompt: str, context_s
             _log_to_file(log_path, f"PRE-FLIGHT: Found {len(card_texts)} cards in '{category or 'General'}'. Evaluating {len(cat_items)} item(s): {cat_items}...")
 
             # Match cards using batched local LLM
-            matches_by_item = await _llm_match_cards_for_category(card_texts, cat_items, category, log_path)
+            chunk_stats: dict[str, int] = {}
+            matches_by_item = await _llm_match_cards_for_category(card_texts, cat_items, category, log_path, stats=chunk_stats)
+            failed_chunks = chunk_stats.get("failed_chunks", 0)
 
             for kw in cat_items:
                 result_entry = {
-                    "item": kw, "category": category or "General", "clipped": [], "already": [], "no_button": [],
+                    "item": kw, "category": category or "General", "clipped": [], "already": [], "no_button": [], "unverified": [],
                     "no_match": False, "llm_error": False, "filter_error": False, "scrape_error": False
                 }
 
@@ -903,6 +945,10 @@ async def safeway_run_pre_flight(browser: BrowserSession, prompt: str, context_s
                                 if status == 'clicked': result_entry["clipped"].append(desc)
                                 elif status == 'already_clipped': result_entry["already"].append(desc)
                                 elif status == 'no_button': result_entry["no_button"].append(desc)
+                                elif status == 'unverified': result_entry["unverified"].append(desc)
+                    elif failed_chunks > 0:
+                        result_entry["llm_error"] = True
+                        clip_result = f"LLM PARTIAL ERROR: {failed_chunks} chunk(s) failed while scanning '{category or 'General'}'; could not confirm '{kw}'."
                     else:
                         result_entry["no_match"] = True
                         clip_result = f"No semantic matches found for '{kw}' among {len(card_texts)} cards."
@@ -929,7 +975,7 @@ async def safeway_run_pre_flight(browser: BrowserSession, prompt: str, context_s
         for category, results in category_groups.items():
             category_has_results = False
             for r in results:
-                has_results = r["clipped"] or r["already"] or r["no_button"]
+                has_results = r["clipped"] or r["already"] or r["no_button"] or r.get("unverified")
                 is_error = r.get("filter_error") or r.get("scrape_error") or r.get("llm_error")
                 if r.get("filter_error"): failed_items.append((r["item"], "Category Filter Failure"))
                 elif r.get("scrape_error"): failed_items.append((r["item"], "Scraping Failure"))
@@ -946,7 +992,7 @@ async def safeway_run_pre_flight(browser: BrowserSession, prompt: str, context_s
             summary_lines.append(f"\n### {emoji} {category}")
 
             for r in results:
-                if not (r["clipped"] or r["already"] or r["no_button"]):
+                if not (r["clipped"] or r["already"] or r["no_button"] or r.get("unverified")):
                     continue
 
                 summary_lines.append(f"\n#### **{r['item'].upper()}**")
@@ -964,6 +1010,10 @@ async def safeway_run_pre_flight(browser: BrowserSession, prompt: str, context_s
                     total_no_button += len(r["no_button"])
                     summary_lines.append(f"* **➖ Auto-sale (no clip needed): {len(r['no_button'])}**")
                     for i, desc in enumerate(r["no_button"], 1):
+                        summary_lines.append(f"  {i}. {_format_deal_markdown(desc)}")
+                if r.get("unverified"):
+                    summary_lines.append(f"* **⚠️ Click unverified (could not confirm clip): {len(r['unverified'])}**")
+                    for i, desc in enumerate(r["unverified"], 1):
                         summary_lines.append(f"  {i}. {_format_deal_markdown(desc)}")
 
         if not_found_items:
@@ -995,6 +1045,7 @@ async def safeway_run_pre_flight(browser: BrowserSession, prompt: str, context_s
 
 class SafewayPlugin(BaseSitePlugin):
     description = "Safeway grocery deals, digital coupons, and product discount clipping."
+    requires_browser = True
 
     def register_actions(self, controller: Any) -> None:
         controller.action('safeway_click_details')(safeway_click_details)
@@ -1008,18 +1059,19 @@ class SafewayPlugin(BaseSitePlugin):
 
     def evaluate_outcome(self, result_text: str) -> Optional[str]:
         lower_res = result_text.lower()
-        # 1. Safeway summary line: "X items searched | Y clipped | ... | Z not found | W failed"
+        # 1. Safeway summary line: "X items searched | Y clipped | A already clipped | B auto-sale | Z not found | W failed"
         summary_match = re.search(
-            r'(\d+)\s*(?:items?|products?)\s*searched[^\n\r]*?(\d+)\s*clipped[^\n\r]*?(?:(\d+)\s*auto-sale[^\n\r]*?)?(\d+)\s*not\s*found(?:[^\n\r]*?(\d+)\s*failed)?',
+            r'(\d+)\s*(?:items?|products?)\s*searched[^\n\r]*?(\d+)\s*clipped(?:\s*\|[^\n\r]*?(\d+)\s*already\s*clipped)?[^\n\r]*?(?:(\d+)\s*auto-sale[^\n\r]*?)?(\d+)\s*not\s*found(?:[^\n\r]*?(\d+)\s*failed)?',
             lower_res
         )
         if summary_match:
             clipped = int(summary_match.group(2))
-            auto_sale = int(summary_match.group(3)) if summary_match.group(3) else 0
-            not_found = int(summary_match.group(4))
-            failed = int(summary_match.group(5)) if summary_match.group(5) else 0
+            already = int(summary_match.group(3)) if summary_match.group(3) else 0
+            auto_sale = int(summary_match.group(4)) if summary_match.group(4) else 0
+            not_found = int(summary_match.group(5))
+            failed = int(summary_match.group(6)) if summary_match.group(6) else 0
 
-            positives = clipped + auto_sale
+            positives = clipped + already + auto_sale
             if positives > 0 and (not_found > 0 or failed > 0):
                 return "PARTIAL_SUCCESS"
             elif positives > 0 and not_found == 0 and failed == 0:
@@ -1031,7 +1083,7 @@ class SafewayPlugin(BaseSitePlugin):
 
         # 2. Section check: Has explicit "No Coupons Found" or "Not Found" section
         has_not_found_section = bool(re.search(r'(?:###|\*\*)\s*(?:❌\s*)?no\s+(?:coupons|items|deals|products)\s+found', lower_res))
-        has_clipped_section = bool(re.search(r'(?:✅\s*clipped|➖\s*auto-sale|successfully clipped|added to cart)', lower_res))
+        has_clipped_section = bool(re.search(r'(?:✅\s*clipped|⏭️\s*already\s*clipped|➖\s*auto-sale|successfully clipped|already clipped|added to cart)', lower_res))
         
         if has_not_found_section and has_clipped_section:
             return "PARTIAL_SUCCESS"

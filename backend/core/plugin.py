@@ -5,6 +5,7 @@ from typing import Optional, Any
 
 class BaseSitePlugin(ABC):
     description: str = ""
+    requires_browser: bool = True
 
     def register_actions(self, controller: Any) -> None:
         """Optionally register site-specific controller actions."""

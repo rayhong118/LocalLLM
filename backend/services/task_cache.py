@@ -81,6 +81,9 @@ def cache_completed_task(task_id: int, task_data: dict):
 def evict_completed_task(task_id: int):
     _completed_tasks_cache.pop(task_id, None)
 
+def clear_all_completed_tasks():
+    _completed_tasks_cache.clear()
+
 def get_cached_contexts_json() -> Optional[str]:
     return _cached_contexts_json
 

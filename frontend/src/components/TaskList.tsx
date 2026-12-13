@@ -1,15 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import { TaskItem } from './TaskItem';
 import { Task } from '../store';
-import { RefreshCw, ListTodo, History, ChevronLeft, ChevronRight } from 'lucide-react';
+import { RefreshCw, ListTodo, History, ChevronLeft, ChevronRight, AlertCircle, X } from 'lucide-react';
+import { apiUrl } from '../api';
 
 interface TaskListProps {
   tasks: Task[];
-  onTasksUpdated: (tasks: Task[]) => void;
+  onTasksUpdated: React.Dispatch<React.SetStateAction<Task[]>>;
 }
 
 export const TaskList: React.FC<TaskListProps> = ({ tasks, onTasksUpdated }) => {
   const [startingTaskIds, setStartingTaskIds] = useState<Set<number>>(new Set());
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Clean up startingTaskIds as tasks transition or appear in state
   useEffect(() => {
@@ -18,7 +20,9 @@ export const TaskList: React.FC<TaskListProps> = ({ tasks, onTasksUpdated }) => 
       let changed = false;
       const next = new Set(prev);
       for (const id of prev) {
-        const hasChildInState = tasks.some((other) => other.parent_id === id);
+        const hasChildInState = tasks.some(
+          (other) => other.parent_id === id && (other.status === 'PENDING' || other.status === 'RUNNING')
+        );
         const hasOnceTransitioned = tasks.some(
           (other) => other.id === id && other.frequency === 'ONCE' && other.status !== 'PENDING'
         );
@@ -40,15 +44,23 @@ export const TaskList: React.FC<TaskListProps> = ({ tasks, onTasksUpdated }) => 
     return () => clearTimeout(timer);
   }, [startingTaskIds]);
 
+  const clearStartingTaskId = (taskId: number) => {
+    setStartingTaskIds((prev) => {
+      const next = new Set(prev);
+      next.delete(taskId);
+      return next;
+    });
+  };
+
   const deleteTask = async (taskId: number, needCancel: boolean) => {
     if (!confirm('Are you sure you want to delete this task?')) return;
     try {
       if (needCancel) {
         await cancelTask(taskId);
       }
-      const res = await fetch(`http://localhost:8000/tasks/${taskId}`, { method: 'DELETE' });
+      const res = await fetch(apiUrl(`/tasks/${taskId}`), { method: 'DELETE' });
       if (res.ok) {
-        onTasksUpdated(tasks.filter((t) => t.id !== taskId));
+        onTasksUpdated((prev) => prev.filter((t) => t.id !== taskId));
       }
     } catch (error) {
       console.error('Failed to delete task:', error);
@@ -57,54 +69,58 @@ export const TaskList: React.FC<TaskListProps> = ({ tasks, onTasksUpdated }) => 
 
   const retryTask = async (taskId: number) => {
     // Immediate on-click responsiveness: enter disabled / starting stage instantly
+    setActionError(null);
     setStartingTaskIds((prev) => new Set(prev).add(taskId));
     try {
-      const res = await fetch(`http://localhost:8000/tasks/${taskId}/retry`, { method: 'POST' });
-      if (res.ok) {
-        const listRes = await fetch('http://localhost:8000/tasks');
-        if (listRes.ok) {
-          const allTasks = await listRes.json();
-          onTasksUpdated(allTasks);
-        }
+      const res = await fetch(apiUrl(`/tasks/${taskId}/retry`), { method: 'POST' });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        clearStartingTaskId(taskId);
+        setActionError(errData.detail || `Failed to retry task #${taskId} (HTTP ${res.status}).`);
+        return;
+      }
+      const listRes = await fetch(apiUrl('/tasks'));
+      if (listRes.ok) {
+        const allTasks = await listRes.json();
+        onTasksUpdated(allTasks);
       }
     } catch (error) {
       console.error('Failed to retry task:', error);
-      setStartingTaskIds((prev) => {
-        const next = new Set(prev);
-        next.delete(taskId);
-        return next;
-      });
+      clearStartingTaskId(taskId);
+      setActionError(`Network error while retrying task #${taskId}.`);
     }
   };
 
   const runNowTask = async (taskId: number) => {
     // Immediate on-click responsiveness: enter disabled / starting stage instantly
+    setActionError(null);
     setStartingTaskIds((prev) => new Set(prev).add(taskId));
     try {
-      const res = await fetch(`http://localhost:8000/tasks/${taskId}/run_now`, { method: 'POST' });
-      if (res.ok) {
-        const listRes = await fetch('http://localhost:8000/tasks');
-        if (listRes.ok) {
-          const allTasks = await listRes.json();
-          onTasksUpdated(allTasks);
-        }
+      const res = await fetch(apiUrl(`/tasks/${taskId}/run_now`), { method: 'POST' });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        clearStartingTaskId(taskId);
+        setActionError(errData.detail || `Failed to start task #${taskId} (HTTP ${res.status}).`);
+        return;
+      }
+      const listRes = await fetch(apiUrl('/tasks'));
+      if (listRes.ok) {
+        const allTasks = await listRes.json();
+        onTasksUpdated(allTasks);
       }
     } catch (error) {
       console.error('Failed to run task now:', error);
-      setStartingTaskIds((prev) => {
-        const next = new Set(prev);
-        next.delete(taskId);
-        return next;
-      });
+      clearStartingTaskId(taskId);
+      setActionError(`Network error while starting task #${taskId}.`);
     }
   };
 
   const cancelTask = async (taskId: number) => {
     try {
-      const res = await fetch(`http://localhost:8000/tasks/${taskId}/cancel`, { method: 'POST' });
+      const res = await fetch(apiUrl(`/tasks/${taskId}/cancel`), { method: 'POST' });
       if (res.ok) {
         const updatedTask = await res.json();
-        onTasksUpdated(tasks.map((t) => (t.id === taskId ? updatedTask : t)));
+        onTasksUpdated((prev) => prev.map((t) => (t.id === taskId ? updatedTask : t)));
       }
     } catch (error) {
       console.error('Failed to cancel task:', error);
@@ -112,7 +128,7 @@ export const TaskList: React.FC<TaskListProps> = ({ tasks, onTasksUpdated }) => 
   };
 
   const handleTaskUpdated = (updatedTask: Task) => {
-    onTasksUpdated(tasks.map((t) => (t.id === updatedTask.id ? updatedTask : t)));
+    onTasksUpdated((prev) => prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)));
   };
 
   const toLocalDate = (dateStr: string | null) => {
@@ -130,9 +146,7 @@ export const TaskList: React.FC<TaskListProps> = ({ tasks, onTasksUpdated }) => 
 
   const recurring = tasks.filter((t) => t.frequency !== 'ONCE');
   const pending = [...tasks]
-    .filter(
-      (t) => t.frequency === 'ONCE' && (t.status === 'PENDING' || t.status === 'RUNNING' || t.status === 'CANCELLED')
-    )
+    .filter((t) => t.frequency === 'ONCE' && (t.status === 'PENDING' || t.status === 'RUNNING'))
     .sort((a, b) => toLocalDate(a.created_at).getTime() - toLocalDate(b.created_at).getTime());
   const history = [...tasks]
     .filter(
@@ -142,7 +156,8 @@ export const TaskList: React.FC<TaskListProps> = ({ tasks, onTasksUpdated }) => 
           t.status === 'SUCCESS' ||
           t.status === 'PARTIAL_SUCCESS' ||
           t.status === 'NO_RESULT' ||
-          t.status === 'FAILED')
+          t.status === 'FAILED' ||
+          t.status === 'CANCELLED')
     )
     .sort(
       (a, b) =>
@@ -229,6 +244,46 @@ export const TaskList: React.FC<TaskListProps> = ({ tasks, onTasksUpdated }) => 
 
   return (
     <div className="animate-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+      {actionError && (
+        <div
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '0.75rem',
+            padding: '0.75rem 1rem',
+            borderRadius: '10px',
+            background: 'var(--color-error-bg)',
+            color: 'var(--color-error)',
+            border: '1px solid var(--color-error)',
+            fontSize: '0.85rem'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <AlertCircle size={16} style={{ flexShrink: 0 }} />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            title="Dismiss error"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              background: 'transparent',
+              border: 'none',
+              color: 'inherit',
+              cursor: 'pointer',
+              padding: '0.2rem'
+            }}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* Recurring Tasks Section */}
       {recurring.length > 0 && (
         <div>

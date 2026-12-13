@@ -48,7 +48,7 @@ CORRIDOR_REGEX_MAP = {
     "2": re.compile(r'\b(?:us-?2|highway\s*2|hwy\s*2)\b', re.IGNORECASE),
 }
 
-RE_ALL_CORRIDORS = re.compile(r'\b(?:all\s*(?:highways?|corridors?|routes?|roads?)|entire|all)\b', re.IGNORECASE)
+RE_ALL_CORRIDORS = re.compile(r'\ball\s+(?:corridors?|highways?|roads?|alerts?|routes?)\b', re.IGNORECASE)
 
 DIRECTION_MAP = {
     "N": "Northbound", "NB": "Northbound",
@@ -243,8 +243,8 @@ def alert_matches_corridors(item: Dict[str, Any], target_corridors: Optional[Set
 def is_in_king_county(item: Dict[str, Any]) -> bool:
     """Determines whether a highway alert is located in or affects King County."""
     county = item.get("County")
-    if county and "king" in str(county).lower():
-        return True
+    if county is not None and str(county).strip():
+        return "king" in str(county).lower()
 
     for lat, lon, _ in _get_alert_coords(item):
         if lat and lon and (KING_LAT_MIN <= lat <= KING_LAT_MAX and KING_LON_MIN <= lon <= KING_LON_MAX):
@@ -330,19 +330,21 @@ async def resolve_timewindow(
     # 1. Weekend Window (covers Friday 6 PM through Monday 5 AM)
     if any(w in q for w in ["following weekend", "next weekend", "this weekend", "upcoming weekend", "weekend"]):
         weekday = now.weekday()
-        if weekday == 4:
+        is_next_weekend = any(w in q for w in ["following weekend", "next weekend"])
+        if is_next_weekend:
+            # Mon-Thu (<4): (4 - weekday) + 7; Fri (4): +7; Sat (5): +6; Sun (6): +5 -> all equal (11 - weekday)
+            start_fri = now + timedelta(days=11 - weekday)
+        elif weekday == 4:
             start_fri = now
         elif weekday in (5, 6):
-            if any(w in q for w in ["following weekend", "next weekend"]):
-                start_fri = now + timedelta(days=(4 - weekday) % 7 + 7)
-            else:
-                start_fri = now - timedelta(days=weekday - 4)
+            start_fri = now - timedelta(days=weekday - 4)
         else:
-            start_fri = now + timedelta(days=(4 - weekday) % 7)
+            start_fri = now + timedelta(days=4 - weekday)
 
         start = start_fri.replace(hour=18, minute=0, second=0, microsecond=0)
         end = (start_fri + timedelta(days=3)).replace(hour=5, minute=0, second=0, microsecond=0)
-        label = f"Upcoming Weekend ({start.strftime('%b %d')} evening – {end.strftime('%b %d')} morning)"
+        prefix = "Next Weekend" if is_next_weekend else "Upcoming Weekend"
+        label = f"{prefix} ({start.strftime('%b %d')} evening – {end.strftime('%b %d')} morning)"
         return start, end, label
 
     # 2. Tomorrow
@@ -456,6 +458,19 @@ def generate_deterministic_bellevue_briefing(impactful: List[Dict[str, Any]], to
     return generate_deterministic_commute_briefing(impactful, total_bellevue, corridors_label="Bellevue & Eastside", timewindow_label=timewindow_label)
 
 
+def _strip_reasoning_tags(text: str) -> str:
+    """Strip closed and unclosed reasoning/thought blocks from LLM output."""
+    if not text:
+        return ""
+    cleaned = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<thought>.*?</thought>', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<\|channel>thought.*?<channel\|>', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<think>.*', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<thought>.*', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<\|channel>thought.*', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
 async def generate_llm_commute_briefing(
     target_alerts: List[Dict[str, Any]], 
     corridors_label: str = "",
@@ -505,14 +520,15 @@ async def generate_llm_commute_briefing(
                         {"role": "user", "content": prompt}
                     ],
                     "temperature": 0.2,
-                    "max_tokens": 800
+                    "max_tokens": 2048
                 }
             )
             if resp.status_code == 200:
                 data = resp.json()
                 content = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-                content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
-                if content and ("Commuter Briefing" in content or "Disruptions" in content or len(content) > 40):
+                content = _strip_reasoning_tags(content)
+                has_bullet = bool(re.search(r'(?m)^\s*[-*]\s+\S', content))
+                if content and has_bullet and len(content) > 120:
                     _log(log_path, "PRE-FLIGHT (WSDOT): LLM commute briefing generated successfully.\n")
                     return content
     except Exception as e:
@@ -799,6 +815,7 @@ async def wsdot_run_pre_flight(
 
 class WsdotPlugin(BaseSitePlugin):
     description = "Washington State DOT highway traffic, road alerts, and pass reports."
+    requires_browser = False
 
     def register_actions(self, controller: Any) -> None:
         controller.action('wsdot_get_highway_alerts')(wsdot_get_highway_alerts)
@@ -810,6 +827,8 @@ class WsdotPlugin(BaseSitePlugin):
 
     def evaluate_outcome(self, result_text: str) -> Optional[str]:
         lower_res = result_text.lower()
+        if "api error" in lower_res or "missing wsdot_access_code" in lower_res or "unable to retrieve highway alerts" in lower_res:
+            return "FAILED"
         wsdot_match = re.search(r'(\d+)\s*alerts?\s*(?:found\s*in|in|found\s*for|found)\s*([a-z\s]+?)\s*.*?out\s*of\s*(\d+)\s*statewide', lower_res)
         if wsdot_match:
             alerts_found = int(wsdot_match.group(1))

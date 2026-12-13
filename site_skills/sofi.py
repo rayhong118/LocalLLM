@@ -106,6 +106,10 @@ def classify_job_title(title: str) -> str:
     norm = re.sub(r'[-_]', ' ', title.lower())
     if RE_LEADERSHIP.search(norm):
         return "SKIP"
+    # Reject non-engineering roles first so "UI/UX Designer" or "Web Marketing Specialist"
+    # are not misclassified as explicit frontend engineering titles.
+    if RE_NON_ENG.search(norm):
+        return "SKIP"
     if RE_EXPLICIT_FRONTEND.search(norm):
         return "EXPLICIT"
     if RE_UNLIKELY.search(norm):
@@ -356,6 +360,7 @@ async def sofi_run_pre_flight(
 
 class SofiPlugin(BaseSitePlugin):
     description = "SoFi Greenhouse careers and engineering job board monitoring."
+    requires_browser = False
 
     async def run_pre_flight(
         self, browser: Optional[BrowserSession], prompt: str, context: str, log_path: str = "", llm: Any = None
@@ -364,7 +369,7 @@ class SofiPlugin(BaseSitePlugin):
 
     def evaluate_outcome(self, result_text: str) -> Optional[str]:
         lower_res = result_text.lower()
-        if "no matching job openings found" in lower_res:
+        if "no matching job openings found" in lower_res or "no job listings found" in lower_res:
             return "NO_RESULT"
         if "explicit title matches" in lower_res or "matched via description" in lower_res or "pre-flight success" in lower_res:
             return "SUCCESS"

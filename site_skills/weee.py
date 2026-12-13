@@ -658,10 +658,16 @@ async def weee_run_pre_flight(browser: BrowserSession, prompt: str, context_str:
             
         page = await browser.get_current_page()
         await page.goto(target_url)
-        try:
-            await page.wait_for_load_state("networkidle", timeout=30000)
-        except Exception:
-            pass
+        # browser_use's CDP Page has no wait_for_load_state; poll document readiness instead.
+        # page.evaluate() returns a string, so compare against 'true' explicitly.
+        for _ in range(60):
+            try:
+                ready = await page.evaluate("() => document.readyState === 'complete' && document.body !== null")
+                if str(ready).strip().lower() == "true":
+                    break
+            except Exception:
+                pass
+            await _asyncio.sleep(0.5)
         await _asyncio.sleep(5)
         
         # Auto-close modal if visible
@@ -1093,21 +1099,24 @@ class WeeePlugin(BaseSitePlugin):
     def evaluate_outcome(self, result_text: str) -> Optional[str]:
         lower_res = result_text.lower()
         summary_match = re.search(
-            r'(\d+)\s*items?\s*searched[^\n\r]*?(\d+)\s*added\s*to\s*favorites[^\n\r]*?(?:(\d+)\s*no\s*favorites\s*button[^\n\r]*?)?(\d+)\s*not\s*found',
+            r'(\d+)\s*items?\s*searched[^\n\r]*?(\d+)\s*added\s*to\s*favorites[^\n\r]*?(?:(\d+)\s*no\s*favorites\s*button[^\n\r]*?)?(\d+)\s*not\s*found(?:[^\n\r]*?(\d+)\s*errors?)?',
             lower_res
         )
         if summary_match:
-            searched = int(summary_match.group(1))
             added = int(summary_match.group(2))
             no_btn = int(summary_match.group(3)) if summary_match.group(3) else 0
             not_found = int(summary_match.group(4))
+            errors = int(summary_match.group(5)) if summary_match.group(5) else 0
 
-            positives = added + no_btn
-            if positives > 0 and not_found > 0:
+            # "no favorites button" means the heart button could not be located -> a failure, not a positive.
+            failures = errors + no_btn
+            if added > 0 and (not_found > 0 or failures > 0):
                 return "PARTIAL_SUCCESS"
-            elif positives > 0 and not_found == 0:
+            if added > 0:
                 return "SUCCESS"
-            elif positives == 0 and not_found > 0:
+            if failures > 0:
+                return "FAILED"
+            if not_found > 0:
                 return "NO_RESULT"
 
         has_not_found = bool(re.search(r'(?:###|\*\*)\s*(?:❌\s*)?no\s+(?:coupons|items|deals|products)\s+found', lower_res))

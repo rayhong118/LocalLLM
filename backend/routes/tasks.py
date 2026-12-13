@@ -3,7 +3,7 @@ import json
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Response, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from backend.database.session import SessionLocal
 from backend.database.models import Task as DBTask, Output as DBOutput, Context as DBContext
@@ -82,13 +82,21 @@ def list_tasks(request: Request, response: Response, page: Optional[int] = None,
             headers["ETag"] = cached_etag
         return Response(content=cached_str, media_type="application/json", headers=headers)
 
-    query = db.query(DBTask).order_by(DBTask.created_at.desc())
+    page = 1 if page is None else page
+    limit = 50 if limit is None else limit
+    if page < 1:
+        raise HTTPException(status_code=422, detail="page must be >= 1")
+    if limit < 1 or limit > 200:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 200")
+
+    query = db.query(DBTask).options(selectinload(DBTask.outputs)).order_by(DBTask.created_at.desc())
     total_count = query.count()
     response.headers["X-Total-Count"] = str(total_count)
     response.headers["Access-Control-Expose-Headers"] = "X-Total-Count"
     
     offset = (page - 1) * limit
-    return query.offset(offset).limit(limit).all()
+    rows = query.offset(offset).limit(limit).all()
+    return [TaskSchema.model_validate(t).model_dump(mode="json") for t in rows]
 
 async def task_event_generator():
     client_version = -1
@@ -145,9 +153,16 @@ def delete_task(task_id: int, db: Session = Depends(get_db)):
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
+    # Cancel any active running process for this task or its children before deleting
+    was_active = cancel_active_agent(task_id) or (task.status == "RUNNING")
+
     # Delete child runs and their logs if this was a recurring parent task
     child_tasks = db.query(DBTask).filter(DBTask.parent_id == task_id).all()
+    child_ids = []
     for child in child_tasks:
+        if cancel_active_agent(child.id) or (child.status == "RUNNING"):
+            was_active = True
+        child_ids.append(child.id)
         delete_task_logs(child.id)
         db.query(DBOutput).filter(DBOutput.task_id == child.id).delete()
         child.contexts.clear()
@@ -159,8 +174,16 @@ def delete_task(task_id: int, db: Session = Depends(get_db)):
     task.contexts.clear()
     db.delete(task)
     db.commit()
+
+    if was_active:
+        try:
+            cleanup_browser_processes()
+        except Exception:
+            pass
     
     task_cache.evict_completed_task(task_id)
+    for cid in child_ids:
+        task_cache.evict_completed_task(cid)
     reload_scheduled_tasks_cache(db)
     task_cache.trigger_task_update()
     return {"message": "Task deleted successfully"}
@@ -204,6 +227,8 @@ def update_task(task_id: int, payload: TaskUpdate, db: Session = Depends(get_db)
     if db_task.frequency == "ONCE":
         db_task.next_run_at = None
     elif schedule_changed or db_task.next_run_at is None:
+        if db_task.hour_of_day is None:
+            raise HTTPException(status_code=422, detail="hour_of_day is required when frequency is not ONCE")
         db_task.next_run_at = calculate_next_run(
             db_task.frequency,
             db_task.hour_of_day,
@@ -225,6 +250,10 @@ async def retry_task(task_id: int, db: Session = Depends(get_db)):
     db_task = db.query(DBTask).filter(DBTask.id == task_id).first()
     if not db_task:
         raise HTTPException(status_code=404, detail="Task not found")
+    if db_task.status == "RUNNING":
+        raise HTTPException(status_code=409, detail="Cannot retry a task that is currently running")
+    if db_task.frequency != "ONCE":
+        raise HTTPException(status_code=400, detail="Cannot retry a recurring task template; use run_now instead")
     
     db_task.status = "PENDING"
     db_task.next_run_at = None 
@@ -308,14 +337,16 @@ async def cancel_task(task_id: int, db: Session = Depends(get_db)):
     if not db_task:
         raise HTTPException(status_code=404, detail="Task not found")
     
+    was_running = db_task.status == "RUNNING"
     # Cancel the running process safely
-    cancel_active_agent(task_id)
+    was_active = cancel_active_agent(task_id)
     
-    # Immediately close any browser window associated with this task
-    try:
-        cleanup_browser_processes()
-    except Exception:
-        pass
+    # Only close browser window if this task was actually active/running
+    if was_active or was_running:
+        try:
+            cleanup_browser_processes()
+        except Exception:
+            pass
     
     db_task.status = "CANCELLED"
     db.commit()

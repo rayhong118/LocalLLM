@@ -68,7 +68,10 @@ PROMPT_NOISE_WORDS = {
 
 
 def _log(log_path: str, msg: str) -> None:
-    if log_path:
+    root_has_file_handler = any(
+        isinstance(h, logging.FileHandler) for h in logging.getLogger().handlers
+    )
+    if log_path and not root_has_file_handler:
         try:
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(msg + "\n")
@@ -344,11 +347,15 @@ async def _run_rss_search(
     xml_data = await fetch_rss_feed(first_url, client)
     all_broad = parse_rss_items(xml_data, max_items=15, max_age_days=max_age_days)
 
-    # Filter broad results so they actually mention the query keywords
-    tokens = [t.lower() for t in query.split() if len(t) > 1]
+    # Filter broad results with word boundaries, requiring the first (brand/core) token or >= 2 query tokens
+    tokens = [t.lower() for t in re.findall(r'[A-Za-z0-9]+', query) if len(t) > 1]
+    token_patterns = [re.compile(r'\b' + re.escape(t) + r'\b', re.IGNORECASE) for t in tokens]
     for d in all_broad:
-        d_title_lower = d["title"].lower()
-        if any(t in d_title_lower for t in tokens):
+        d_title = d["title"]
+        matched_indices = [idx for idx, pat in enumerate(token_patterns) if pat.search(d_title)]
+        if not matched_indices:
+            continue
+        if (0 in matched_indices) or len(matched_indices) >= 2:
             deals.append(d)
             if len(deals) >= max_results:
                 break
@@ -481,7 +488,8 @@ async def validate_candidate_deals_with_llm(
     target_item: str,
     candidates: List[Dict[str, Any]],
     log_path: str = "",
-    warnings: Optional[List[str]] = None
+    warnings: Optional[List[str]] = None,
+    semaphore: Optional[asyncio.Semaphore] = None
 ) -> List[Dict[str, Any]]:
     """
     Stage 2: Validate candidate deals against the original full item name and its details.
@@ -525,49 +533,61 @@ Respond with ONLY a JSON object in this format:
 """
     stage2_timeout = min(float(getattr(config, "LLM_TIMEOUT", 120)), STAGE2_TIMEOUT_SECONDS)
     fail_reason = ""
-    try:
-        async with httpx.AsyncClient(timeout=stage2_timeout) as client:
-            resp = await client.post(
-                f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
-                json={
-                    "model": config.LLM_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                    "temperature": 0
-                }
-            )
-            if resp.status_code == 200:
-                raw = (
-                    resp.json().get("choices", [{}])[0].get("message", {}).get("content", "")
-                    or resp.json().get("message", {}).get("content", "")
+
+    async def _do_validate() -> Tuple[Optional[List[Dict[str, Any]]], str]:
+        try:
+            async with httpx.AsyncClient(timeout=stage2_timeout) as client:
+                resp = await client.post(
+                    f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
+                    headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
+                    json={
+                        "model": config.LLM_MODEL,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "stream": False,
+                        "temperature": 0
+                    }
                 )
-                data = json.loads(clean_json_text(raw))
-                evals = data.get("evaluations", [])
-                match_map = {
-                    int(ev["deal_index"]): (ev.get("is_match", False), ev.get("reason", ""))
-                    for ev in evals
-                    if "deal_index" in ev
-                }
+                if resp.status_code == 200:
+                    raw = (
+                        resp.json().get("choices", [{}])[0].get("message", {}).get("content", "")
+                        or resp.json().get("message", {}).get("content", "")
+                    )
+                    data = json.loads(clean_json_text(raw))
+                    evals = data.get("evaluations", [])
+                    match_map = {
+                        int(ev["deal_index"]): (ev.get("is_match", False), ev.get("reason", ""))
+                        for ev in evals
+                        if "deal_index" in ev
+                    }
 
-                validated = []
-                for i, deal in enumerate(candidates, 1):
-                    is_match, reason = match_map.get(i, (True, "No explicit evaluation"))
-                    if is_match:
-                        validated.append(deal)
-                    else:
-                        _log(log_path, f"Slickdeals: Stage 2 REJECTED deal for '{target_item}': '{deal['title']}' ({reason})")
+                    validated = []
+                    for i, deal in enumerate(candidates, 1):
+                        # Reject candidates the LLM did not explicitly evaluate (fail closed, not open)
+                        is_match, reason = match_map.get(i, (False, "No explicit evaluation returned by LLM"))
+                        if is_match:
+                            validated.append(deal)
+                        else:
+                            _log(log_path, f"Slickdeals: Stage 2 REJECTED deal for '{target_item}': '{deal['title']}' ({reason})")
 
-                _log(log_path, f"Slickdeals: Stage 2 Validation for '{target_item}': {len(candidates)} candidate(s) -> {len(validated)} verified.")
-                return validated
-            fail_reason = f"HTTP {resp.status_code}"
-    except Exception as e:
-        fail_reason = _format_exc(e)
+                    _log(log_path, f"Slickdeals: Stage 2 Validation for '{target_item}': {len(candidates)} candidate(s) -> {len(validated)} verified.")
+                    return validated, ""
+                return None, f"HTTP {resp.status_code}"
+        except Exception as e:
+            return None, _format_exc(e)
 
-    _log(log_path, f"Slickdeals: Stage 2 validation fallback due to {fail_reason}; retaining candidates.")
+    if semaphore is not None:
+        async with semaphore:
+            validated_res, fail_reason = await _do_validate()
+    else:
+        validated_res, fail_reason = await _do_validate()
+
+    if validated_res is not None:
+        return validated_res
+
+    _log(log_path, f"Slickdeals: Stage 2 validation failed for '{target_item}' due to {fail_reason}; dropping {len(candidates)} unverified candidate(s).")
     if warnings is not None:
-        warnings.append(f"Stage 2 validation fell back for '{target_item}' ({fail_reason}); unverified candidates retained.")
-    return candidates
+        warnings.append(f"Stage 2 validation failed for '{target_item}' ({fail_reason}); unverified candidates were excluded.")
+    return []
 
 
 # ==============================================================================
@@ -660,6 +680,7 @@ class SlickdealsPlugin(BaseSitePlugin):
     description: str = (
         "Search and monitor deals on Slickdeals using RSS feeds for watchlisted items or trending/popular deals."
     )
+    requires_browser = False
 
     async def run_pre_flight(
         self,
@@ -728,10 +749,11 @@ class SlickdealsPlugin(BaseSitePlugin):
             item_deals_list = results[:-1]
             frontpage_deals = results[-1]
 
-            # Stage 2: Validate candidate deals against full target item details via LLM
+            # Stage 2: Validate candidate deals against full target item details via LLM (throttled to 1 concurrent request)
             _log(log_path, "Slickdeals: Stage 2 - Validating candidates against item details via LLM...")
+            stage2_sem = asyncio.Semaphore(1)
             val_tasks = [
-                validate_candidate_deals_with_llm(item, deals, log_path=log_path, warnings=warnings)
+                validate_candidate_deals_with_llm(item, deals, log_path=log_path, warnings=warnings, semaphore=stage2_sem)
                 for item, deals in zip(watchlist_items, item_deals_list)
             ]
             validated_deals_list = await asyncio.gather(*val_tasks)
@@ -752,7 +774,7 @@ class SlickdealsPlugin(BaseSitePlugin):
             frontpage_matches: List[Dict[str, Any]] = []
             if frontpage_candidates:
                 fp_val_tasks = [
-                    validate_candidate_deals_with_llm(target_item, [deal], log_path=log_path, warnings=warnings)
+                    validate_candidate_deals_with_llm(target_item, [deal], log_path=log_path, warnings=warnings, semaphore=stage2_sem)
                     for target_item, deal in frontpage_candidates
                 ]
                 fp_val_results = await asyncio.gather(*fp_val_tasks)
