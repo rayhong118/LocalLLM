@@ -45,6 +45,8 @@ IS_WINDOWS = sys.platform == 'win32'
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 TELEGRAM_NOTIFY_ALL = os.environ.get("TELEGRAM_NOTIFY_ALL", "true").lower() in ("true", "1", "yes")
+TELEGRAM_MODE = os.environ.get("TELEGRAM_MODE", "summary").strip().lower()  # "summary" or "full"
+TELEGRAM_DASHBOARD_URL = os.environ.get("TELEGRAM_DASHBOARD_URL", os.environ.get("DASHBOARD_URL", "")).strip()
 
 # Turso Database Configuration
 TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL", "").strip()

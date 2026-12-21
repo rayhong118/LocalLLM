@@ -432,11 +432,19 @@ class AgentPipeline:
     async def _notify(self, status: str, content: str):
         if not self._should_notify():
             return
+        duration_seconds = None
+        if self.task and getattr(self.task, "started_at", None):
+            try:
+                now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+                duration_seconds = max(0.0, (now_utc - self.task.started_at).total_seconds())
+            except Exception:
+                pass
         await send_telegram_notification(
             task_id=self.task_id,
             prompt=self.prompt,
             status=status,
-            result_content=content
+            result_content=content,
+            duration_seconds=duration_seconds,
         )
 
     # ------------------------------------------------------------------
