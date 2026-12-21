@@ -1,4 +1,4 @@
-﻿# run.ps1 — Verify LM Studio connection, sync dependencies, then run LocalLLM
+# run.ps1 — Verify LM Studio connection, sync dependencies, then run LocalLLM
 
 $ErrorActionPreference = "Stop"
 
@@ -100,7 +100,7 @@ if (-not $connected) {
 }
 else {
     # ── Automatic Model Detection & Loading ─────────────────────────────────────────
-    $targetModel = if ($env:LLM_MODEL) { $env:LLM_MODEL } else { "google/gemma-4-12b-qat" }
+    $targetModel = if ($env:LLM_MODEL) { $env:LLM_MODEL } else { "meta/muse-glimmer-1.5" }
     $ctxLength = if ($env:CONTEXT_WINDOW) { [int]$env:CONTEXT_WINDOW } else { 32768 }
 
     try {
