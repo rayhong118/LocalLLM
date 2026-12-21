@@ -41,7 +41,15 @@ MAJOR_BENCHMARKS = [
     {"symbol": "^TNX", "name": "10-Year Treasury Yield", "etf": "TLT"},
 ]
 
-# Major sector ETFs (used when no watchlist is configured to provide rich macro depth)
+# Cross-asset macro proxies (provides Gemini-style commodities, USD & crypto context)
+MACRO_PROXIES = [
+    {"symbol": "CL=F", "name": "WTI Crude Oil"},
+    {"symbol": "GC=F", "name": "Gold Futures"},
+    {"symbol": "DX-Y.NYB", "name": "US Dollar Index"},
+    {"symbol": "BTC-USD", "name": "Bitcoin"},
+]
+
+# Major sector ETFs (fetched in both watchlist and macro modes to show market breadth & rotation)
 SECTOR_ETFS = [
     {"symbol": "XLK", "name": "Technology"},
     {"symbol": "XLF", "name": "Financials"},
@@ -92,6 +100,28 @@ def _strip_reasoning_tags(text: str) -> str:
 def _format_exc(e: Exception) -> str:
     msg = str(e).strip()
     return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
+
+
+def _format_price(sym: str, val: Optional[float], integer_range: bool = False) -> str:
+    """Format prices/levels with accurate units for indices, yields, volatility, and DXY."""
+    if val is None:
+        return "N/A"
+    if sym == "^TNX":
+        return f"{val:.2f}%"
+    if sym in ("^VIX", "DX-Y.NYB"):
+        return f"{val:,.0f}" if integer_range else f"{val:,.2f}"
+    return f"${val:,.0f}" if integer_range else f"${val:,.2f}"
+
+
+def _log(log_path: str, message: str) -> None:
+    """Write a line to log_path without duplicating if the root logger already has a FileHandler."""
+    logger.info(message)
+    root_has_file_handler = any(
+        isinstance(h, logging.FileHandler) for h in logging.getLogger().handlers
+    )
+    if log_path and not root_has_file_handler:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"{message}\n")
 
 
 # ==========================================
@@ -551,47 +581,100 @@ def analyze_near_future_catalysts(
 
 async def generate_llm_aftermarket_briefing(
     indices_data: Dict[str, Dict[str, Any]],
+    macro_data: Dict[str, Dict[str, Any]],
+    sector_data: Dict[str, Dict[str, Any]],
     watchlist_data: Dict[str, Dict[str, Any]],
     catalysts: Dict[str, Any],
+    macro_news: List[Dict[str, Any]],
+    stock_news_by_sym: Dict[str, List[Dict[str, Any]]],
     log_path: str = ""
 ) -> str:
-    """Uses LLM to generate an executive market wrap and near-term outlook."""
+    """Uses LLM to generate a Gemini-style market recap with drivers, sectors, and watchlist takeaways."""
     spx = indices_data.get("^GSPC", {})
     nasdaq = indices_data.get("^IXIC", {})
+    dji = indices_data.get("^DJI", {})
+    rut = indices_data.get("^RUT", {})
     vix = indices_data.get("^VIX", {})
-    
-    spx_chg = spx.get("reg_pct", 0.0)
-    nasdaq_chg = nasdaq.get("reg_pct", 0.0)
-    vix_val = vix.get("last_price", 0.0)
+    tnx = indices_data.get("^TNX", {})
 
-    # Format watchlist summary for LLM prompt
-    wl_summary = []
-    for s, d in watchlist_data.items():
-        if not d.get("error"):
-            reg_c = d.get("reg_close") or 0.0
-            post_p = d.get("post_price") or reg_c
-            reg_pct = d.get("reg_pct") or 0.0
-            post_pct = d.get("post_pct") or 0.0
-            wl_summary.append(
-                f"{s}: Regular Close ${reg_c:.2f} ({reg_pct:+.2f}%), "
-                f"Post-Market ${post_p:.2f} ({post_pct:+.2f}%)"
+    spx_chg = spx.get("reg_pct") or 0.0
+    nasdaq_chg = nasdaq.get("reg_pct") or 0.0
+    dji_chg = dji.get("reg_pct") or 0.0
+    rut_chg = rut.get("reg_pct") or 0.0
+    vix_val = vix.get("last_price") or 0.0
+    tnx_val = tnx.get("last_price") or 0.0
+
+    # Ranked sectors (leaders -> laggards)
+    ranked_sectors = sorted(
+        [
+            (s["name"], s["symbol"], sector_data.get(s["symbol"], {}).get("reg_pct") or 0.0)
+            for s in SECTOR_ETFS
+            if sector_data.get(s["symbol"]) and not sector_data[s["symbol"]].get("error")
+        ],
+        key=lambda x: x[2],
+        reverse=True,
+    )
+    leaders_str = ", ".join(f"{name} ({sym}) {pct:+.2f}%" for name, sym, pct in ranked_sectors[:3])
+    laggards_str = ", ".join(f"{name} ({sym}) {pct:+.2f}%" for name, sym, pct in ranked_sectors[-3:])
+
+    # Cross-asset macro proxies
+    macro_summary = []
+    for m in MACRO_PROXIES:
+        d = macro_data.get(m["symbol"], {})
+        if d and not d.get("error") and d.get("reg_close") is not None:
+            macro_summary.append(
+                f"{m['name']}: {_format_price(m['symbol'], d['reg_close'])} ({(d.get('reg_pct') or 0.0):+.2f}%)"
             )
 
+    # Watchlist summary + attached headlines
+    wl_lines = []
+    for sym, d in watchlist_data.items():
+        if d.get("error"):
+            continue
+        reg_c = d.get("reg_close") or 0.0
+        reg_pct = d.get("reg_pct") or 0.0
+        post_p = d.get("post_price")
+        post_str = f", After-Hours ${post_p:.2f} ({(d.get('post_pct') or 0.0):+.2f}%)" if post_p is not None else ""
+        vol = d.get("volume")
+        avg_vol = d.get("avg_vol_10d")
+        vol_str = f", Vol {(vol / avg_vol):.2f}x" if (vol and avg_vol and avg_vol > 0) else ""
+        sma50 = d.get("sma_50")
+        sma_note = f", {'above' if reg_c >= sma50 else 'below'} 50-DMA" if sma50 else ""
+        headlines = [n["title"] for n in stock_news_by_sym.get(sym, [])[:2]]
+        news_str = f" | Headlines: {'; '.join(headlines)}" if headlines else ""
+        wl_lines.append(f"- {sym}: ${reg_c:.2f} ({reg_pct:+.2f}%){post_str}{vol_str}{sma_note}{news_str}")
+
+    macro_headlines = [f"- {n['title']} ({n.get('source', 'Wire')})" for n in macro_news[:5]]
     upcoming_earnings = [f"{e['symbol']} on {e['date']} (Est EPS: {e['eps_est']})" for e in catalysts.get("earnings", [])[:4]]
+    upcoming_divs = [f"{d['symbol']} ex-div {d['ex_date']}" for d in catalysts.get("dividends", [])[:3]]
+
+    watchlist_section_instruction = (
+        "3. `#### 🎯 Watchlist Movers & Drivers` — 1 concise bullet per watchlist stock tying its move, after-hours action, and volume to its provided headline(s).\n"
+        if wl_lines else ""
+    )
+    next_num = "4" if wl_lines else "3"
 
     prompt = (
-        "You are a Wall Street quantitative market strategist writing a concise After-Market Daily Wrap.\n\n"
-        "MARKET DATA SUMMARY:\n"
-        f"- S&P 500: {spx_chg:+.2f}%\n"
-        f"- Nasdaq Composite: {nasdaq_chg:+.2f}%\n"
-        f"- CBOE Volatility (VIX): {vix_val:.2f}\n"
-        f"- Monitored Equities: {'; '.join(wl_summary) if wl_summary else 'Broad Market Major Indices Focus'}\n"
-        f"- Upcoming Earnings: {'; '.join(upcoming_earnings) if upcoming_earnings else 'No immediate mega-cap earnings'}\n\n"
-        "INSTRUCTIONS:\n"
-        "Write exactly 2 to 3 concise, professional paragraphs:\n"
-        "1. Session Recap: Market sentiment, index leadership vs weakness, after-hours movements.\n"
-        "2. Strategic Watchpoints: Key risks, upcoming earnings/macro catalysts, and levels to watch for the next opening bell.\n"
-        "Output ONLY the markdown paragraphs. No preamble, no greetings."
+        "You are a concise, authoritative financial analyst writing a daily stock market closing wrap in the style of Gemini's market summary.\n"
+        "Use ONLY the data and headlines provided below. Do NOT invent prices, dates, or news events not present in the context.\n\n"
+        "=== MARKET DATA ===\n"
+        f"- S&P 500: {spx_chg:+.2f}% | Nasdaq: {nasdaq_chg:+.2f}% | Dow: {dji_chg:+.2f}% | Russell 2000: {rut_chg:+.2f}%\n"
+        f"- VIX: {vix_val:.2f} | 10Y Treasury Yield: {tnx_val:.2f}%\n"
+        f"- Cross-Asset: {'; '.join(macro_summary) if macro_summary else 'N/A'}\n"
+        f"- Sector Leaders: {leaders_str or 'N/A'}\n"
+        f"- Sector Laggards: {laggards_str or 'N/A'}\n"
+        f"- Upcoming Earnings (30d): {'; '.join(upcoming_earnings) if upcoming_earnings else 'None for watchlist'}\n"
+        f"- Upcoming Dividends: {'; '.join(upcoming_divs) if upcoming_divs else 'None'}\n\n"
+        "=== BROAD MARKET HEADLINES ===\n"
+        + ("\n".join(macro_headlines) if macro_headlines else "- No headlines retrieved")
+        + "\n\n"
+        + (f"=== WATCHLIST EQUITIES ===\n" + "\n".join(wl_lines) + "\n\n" if wl_lines else "")
+        + "=== OUTPUT FORMAT ===\n"
+        "Output clean Markdown with these exact sections (no preamble, no greeting):\n"
+        "1. Start with a bold 1-sentence **TL;DR:** summarizing the session tone, index performance, and primary driver.\n"
+        "2. `#### 🔑 Key Market Drivers` — 3 to 4 crisp bullet points synthesizing WHY the market, yields, and sectors moved today.\n"
+        + watchlist_section_instruction
+        + f"{next_num}. `#### 👀 What to Watch Next` — 2 concise bullets covering near-term catalysts and key technical/macro levels.\n"
     )
 
     try:
@@ -604,7 +687,8 @@ async def generate_llm_aftermarket_briefing(
                     "model": config.LLM_MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "temperature": 0.2
+                    "temperature": 0.2,
+                    "max_tokens": 1500
                 }
             )
             if resp.status_code == 200:
@@ -615,28 +699,51 @@ async def generate_llm_aftermarket_briefing(
                 elif "message" in res_json:
                     content = res_json.get("message", {}).get("content", "").strip()
                 content = _strip_reasoning_tags(content)
-                if content:
-                    if log_path:
-                        with open(log_path, "a", encoding="utf-8") as f:
-                            f.write("AfterMarket: LLM executive commentary generated successfully.\n")
+                if content and len(content) > 100:
+                    _log(log_path, "AfterMarket: LLM executive commentary generated successfully.")
                     return content
     except Exception as e:
         logger.debug(f"[afterMarket] LLM briefing notice ({_format_exc(e)}); using analytical deterministic briefing.")
 
-    # High-quality deterministic fallback briefing
-    tone = "cautious" if spx_chg < -0.5 else ("bullish" if spx_chg > 0.5 else "mixed/consolidating")
-    vol_note = "Elevated volatility regime" if vix_val > 19 else "Low-volatility environment"
+    # Rich deterministic Gemini-style fallback briefing
+    tone = "risk-off" if spx_chg < -0.5 else ("risk-on" if spx_chg > 0.5 else "mixed")
+    vol_note = "an elevated volatility regime" if vix_val > 19 else "a low-volatility environment"
+    leader_txt = f"{ranked_sectors[0][0]} ({ranked_sectors[0][2]:+.2f}%)" if ranked_sectors else "broad equities"
+    laggard_txt = f"{ranked_sectors[-1][0]} ({ranked_sectors[-1][2]:+.2f}%)" if ranked_sectors else "defensives"
 
-    briefing = (
-        f"The trading session concluded on a **{tone}** note, with the S&P 500 recording a {spx_chg:+.2f}% change "
-        f"and the tech-heavy Nasdaq Composite closing at {nasdaq_chg:+.2f}%. The CBOE Volatility Index (VIX) "
-        f"settled at **{vix_val:.2f}**, reflecting a {vol_note.lower()} across equity benchmarks. "
-        "In the post-market session, trading volumes tapered off as participants digested regular-hours institutional flows.\n\n"
-        "Looking forward, market participants should closely monitor upcoming corporate earnings releases and macroeconomic "
-        "catalysts. Preserving capital discipline around critical 50-day moving average support thresholds will be key as "
-        "the market prepares for the next opening bell."
-    )
-    return briefing
+    fb_lines = [
+        f"**TL;DR:** U.S. equities finished **{tone}** (S&P 500 {spx_chg:+.2f}%, Nasdaq {nasdaq_chg:+.2f}%, Dow {dji_chg:+.2f}%, Russell 2000 {rut_chg:+.2f}%), "
+        f"with **{leader_txt}** leading and **{laggard_txt}** lagging as VIX settled at **{vix_val:.2f}** ({vol_note}) and the 10Y yield closed at **{tnx_val:.2f}%**.",
+        "",
+        "#### 🔑 Key Market Drivers",
+    ]
+    if macro_news:
+        for n in macro_news[:3]:
+            fb_lines.append(f"- **{n.get('source', 'Market Wire')}:** {n.get('title', '').strip()}")
+    else:
+        fb_lines.append(f"- Sector rotation favored **{leader_txt}** over **{laggard_txt}**.")
+        fb_lines.append(f"- Rates & volatility: 10Y Treasury yield at **{tnx_val:.2f}%**, VIX at **{vix_val:.2f}**.")
+
+    valid_wl = [(sym, d) for sym, d in watchlist_data.items() if not d.get("error")]
+    if valid_wl:
+        fb_lines.append("")
+        fb_lines.append("#### 🎯 Watchlist Movers")
+        sorted_wl = sorted(valid_wl, key=lambda x: x[1].get("reg_pct") or 0.0, reverse=True)
+        for sym, d in sorted_wl:
+            reg_pct = d.get("reg_pct") or 0.0
+            post_val = d.get("post_price")
+            post_note = f", AH {(d.get('post_pct') or 0.0):+.2f}%" if post_val is not None else ""
+            top_hl = stock_news_by_sym.get(sym, [{}])[0].get("title") if stock_news_by_sym.get(sym) else ""
+            hl_note = f" — *{top_hl}*" if top_hl else ""
+            fb_lines.append(f"- **{sym}:** {reg_pct:+.2f}%{post_note}{hl_note}")
+
+    fb_lines.append("")
+    fb_lines.append("#### 👀 What to Watch Next")
+    if upcoming_earnings:
+        fb_lines.append(f"- **Upcoming Earnings:** {', '.join(upcoming_earnings)}.")
+    fb_lines.append("- **Key Levels & Macro:** Watch 50-day moving average support across major indices alongside upcoming FOMC, CPI, and payrolls releases.")
+
+    return "\n".join(fb_lines)
 
 
 # ==========================================
@@ -647,6 +754,7 @@ def format_aftermarket_report(
     session_title: str,
     session_status: str,
     indices_data: Dict[str, Dict[str, Any]],
+    macro_data: Dict[str, Dict[str, Any]],
     watchlist_data: Dict[str, Dict[str, Any]],
     sector_data: Dict[str, Dict[str, Any]],
     catalysts: Dict[str, Any],
@@ -655,30 +763,28 @@ def format_aftermarket_report(
     llm_briefing: str,
     is_watchlist_mode: bool
 ) -> str:
-    """Format the complete After-Market report into professional, structured GitHub Markdown."""
+    """Format the complete After-Market report into a Gemini-style structured GitHub Markdown briefing."""
     lines: List[str] = []
 
     # Title & Header
-    lines.append("# 📈 Daily After-Market & Closing Report")
+    lines.append("# 📈 Daily Market Close & After-Market Briefing")
     lines.append(f"**Session:** {session_title} | **Status:** `{session_status}` | **Source:** *Yahoo Finance (yfinance)*")
     lines.append("")
 
-    # Executive Briefing
+    # Executive Recap (Gemini-style TL;DR, Key Drivers, Watchlist Movers, Outlook)
     if llm_briefing:
-        lines.append("### 📝 Executive Market Synthesis")
-        for para in llm_briefing.split("\n\n"):
-            if para.strip():
-                lines.append(f"> {para.strip()}")
+        lines.append("### 📝 Market Recap")
+        lines.append(llm_briefing.strip())
         lines.append("")
 
-    # 1. Major Benchmark Indices Table
-    lines.append("### 📊 Major Market Benchmarks & Volatility")
-    lines.append("| Index / Benchmark | Symbol | Regular Close | Day Change ($) | Day Change (%) | 52-Wk Range | 50-Day SMA |")
+    # 1. Major Benchmark Indices & Cross-Asset Macro Pulse
+    lines.append("### 📊 Major Benchmarks & Macro Pulse")
+    lines.append("| Index / Asset | Symbol | Regular Close | Day Change | Day Change (%) | 52-Wk Range | 50-Day SMA |")
     lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
 
-    for bench in MAJOR_BENCHMARKS:
+    for bench in MAJOR_BENCHMARKS + MACRO_PROXIES:
         sym = bench["symbol"]
-        d = indices_data.get(sym, {})
+        d = indices_data.get(sym) or macro_data.get(sym) or {}
         if not d or d.get("error"):
             continue
 
@@ -686,15 +792,12 @@ def format_aftermarket_report(
         reg_close_val = d.get('reg_close')
         year_low_val = d.get('year_low')
         year_high_val = d.get('year_high')
-        if sym == "^TNX":
-            close_p = f"{reg_close_val:.2f}%" if reg_close_val is not None else "N/A"
-            rng_str = f"{year_low_val:.2f}% - {year_high_val:.2f}%" if year_low_val is not None and year_high_val is not None else "N/A"
-        elif sym == "^VIX":
-            close_p = f"{reg_close_val:,.2f}" if reg_close_val is not None else "N/A"
-            rng_str = f"{year_low_val:,.2f} - {year_high_val:,.2f}" if year_low_val is not None and year_high_val is not None else "N/A"
+        close_p = _format_price(sym, reg_close_val)
+        if year_low_val is not None and year_high_val is not None:
+            int_rng = sym not in ("^TNX", "^VIX", "DX-Y.NYB")
+            rng_str = f"{_format_price(sym, year_low_val, integer_range=int_rng)} - {_format_price(sym, year_high_val, integer_range=int_rng)}"
         else:
-            close_p = f"${reg_close_val:,.2f}" if reg_close_val is not None else "N/A"
-            rng_str = f"${year_low_val:,.0f} - ${year_high_val:,.0f}" if year_low_val is not None and year_high_val is not None else "N/A"
+            rng_str = "N/A"
 
         chg_d = f"{d.get('reg_chg', 0):+,.2f}" if d.get('reg_chg') is not None else "0.00"
         pct = d.get('reg_pct', 0.0)
@@ -711,7 +814,7 @@ def format_aftermarket_report(
 
     lines.append("")
 
-    # 2. Watchlist Stocks or Sector Overview
+    # 2. Watchlist Stocks Table (when configured)
     if is_watchlist_mode and watchlist_data:
         lines.append(f"### 🎯 Monitored Watchlist Equities ({len(watchlist_data)} Stocks)")
         lines.append("| Ticker | Reg Close | Day Chg (%) | After-Hours / Post-Market | Post Chg (%) | Day Range | 52-Wk Position | Volume Ratio |")
@@ -748,18 +851,21 @@ def format_aftermarket_report(
             lines.append(f"| **{sym}** | {reg_close} | {reg_pct_str} | {post_p} | {post_pct_str} | {day_rng} | {rng_pos} | {vol_ratio_str} |")
 
         lines.append("")
-    else:
-        # No watchlist mode: Display S&P 500 Sector Performance
-        lines.append("### 🌐 S&P 500 Sector ETF Performance (Macro Breadth)")
-        lines.append("| Sector | ETF | Close | Day Change (%) | 52-Wk Range | Trend |")
+
+    # 3. Sector Performance (Always shown, sorted Leaders -> Laggards)
+    valid_sectors = [
+        (s, sector_data.get(s["symbol"], {}))
+        for s in SECTOR_ETFS
+        if sector_data.get(s["symbol"]) and not sector_data[s["symbol"]].get("error")
+    ]
+    if valid_sectors:
+        valid_sectors.sort(key=lambda pair: pair[1].get("reg_pct") or 0.0, reverse=True)
+        lines.append("### 🧭 Sector Performance (Leaders → Laggards)")
+        lines.append("| Sector | ETF | Close | Day Change (%) | 52-Wk Range | 50-Day Trend |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
 
-        for s in SECTOR_ETFS:
+        for s, d in valid_sectors:
             sym = s["symbol"]
-            d = sector_data.get(sym, {})
-            if not d or d.get("error"):
-                continue
-
             name = s["name"]
             close_p = f"${d.get('reg_close', 0):.2f}" if d.get('reg_close') else "N/A"
             pct = d.get('reg_pct', 0.0)
@@ -769,10 +875,11 @@ def format_aftermarket_report(
 
             sma_50 = d.get('sma_50')
             trend = "Bullish 🟢" if d.get('reg_close') and sma_50 and d['reg_close'] >= sma_50 else "Bearish 🔴"
-
             lines.append(f"| **{name}** | `{sym}` | {close_p} | {pct_str} | {rng_str} | {trend} |")
 
         lines.append("")
+
+    if not is_watchlist_mode:
         lines.append("> ℹ️ *Tip: Tracking broad market benchmarks. To track specific portfolio stocks, add a 'Stock watchlist' Context entry (e.g., MSFT, AAPL, NVDA) in your dashboard.*")
         lines.append("")
 
@@ -913,54 +1020,49 @@ async def aftermarket_run_pre_flight(
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write("PRE-FLIGHT (AFTERMARKET): No watchlist context found. Gathering MACRO news and broad market indices only (excluding individual company noise).\n")
 
-    # 3. Concurrently Fetch yfinance Data
+    # 3. Concurrently Fetch yfinance Data (benchmarks + cross-asset macro + sectors + watchlist)
     benchmark_symbols = [b["symbol"] for b in MAJOR_BENCHMARKS]
-    if log_path:
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(f"PRE-FLIGHT (AFTERMARKET): Querying yfinance for {len(benchmark_symbols)} benchmark indices...\n")
+    macro_symbols = [m["symbol"] for m in MACRO_PROXIES]
+    sector_symbols = [s["symbol"] for s in SECTOR_ETFS]
+    _log(log_path, f"PRE-FLIGHT (AFTERMARKET): Querying yfinance for {len(benchmark_symbols)} benchmarks, {len(macro_symbols)} macro proxies, {len(sector_symbols)} sector ETFs...")
 
-    # Fetch benchmarks
-    indices_data = await fetch_all_tickers_data(benchmark_symbols)
-
-    # Fetch watchlist stocks (if configured) or sector ETFs (if no watchlist)
-    watchlist_data: Dict[str, Dict[str, Any]] = {}
-    sector_data: Dict[str, Dict[str, Any]] = {}
-
+    fetch_coros = [
+        fetch_all_tickers_data(benchmark_symbols),
+        fetch_all_tickers_data(macro_symbols),
+        fetch_all_tickers_data(sector_symbols),
+    ]
     if is_watchlist_mode:
-        if log_path:
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(f"PRE-FLIGHT (AFTERMARKET): Querying yfinance for {len(watchlist_tickers)} watchlist stocks...\n")
-        watchlist_data = await fetch_all_tickers_data(watchlist_tickers)
-    else:
-        sector_symbols = [s["symbol"] for s in SECTOR_ETFS]
-        if log_path:
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(f"PRE-FLIGHT (AFTERMARKET): Querying yfinance for {len(sector_symbols)} sector ETFs...\n")
-        sector_data = await fetch_all_tickers_data(sector_symbols)
+        _log(log_path, f"PRE-FLIGHT (AFTERMARKET): Querying yfinance for {len(watchlist_tickers)} watchlist stocks...")
+        fetch_coros.append(fetch_all_tickers_data(watchlist_tickers))
+
+    fetched_groups = await asyncio.gather(*fetch_coros)
+    indices_data = fetched_groups[0]
+    macro_data = fetched_groups[1]
+    sector_data = fetched_groups[2]
+    watchlist_data: Dict[str, Dict[str, Any]] = fetched_groups[3] if is_watchlist_mode else {}
 
     # 4. Analyze Near-Future Catalysts (Earnings, Dividends, Breakouts, Technicals)
     catalysts = analyze_near_future_catalysts(watchlist_data, indices_data)
-    if log_path:
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(f"PRE-FLIGHT (AFTERMARKET): Identified {len(catalysts.get('earnings', []))} upcoming earnings dates.\n")
+    _log(log_path, f"PRE-FLIGHT (AFTERMARKET): Identified {len(catalysts.get('earnings', []))} upcoming earnings dates (next 30d).")
 
-    # 5. Fetch Recent News via RSS (Macro News + Watchlist News)
-    if log_path:
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write("PRE-FLIGHT (AFTERMARKET): Fetching recent market news from Google News RSS...\n")
+    # 5. Fetch Recent News Concurrently via Google News RSS (Macro + Watchlist)
+    _log(log_path, "PRE-FLIGHT (AFTERMARKET): Fetching recent market news concurrently from Google News RSS...")
+    macro_news_coro = fetch_rss_news_for_query("stock+market+closing+bell+OR+after+hours+OR+wall+street+when:2d", max_items=5)
+    news_syms = watchlist_tickers[:5] if is_watchlist_mode else []
+    stock_news_coros = [fetch_rss_news_for_query(f"{sym}+stock+when:2d", max_items=2) for sym in news_syms]
+    news_results = await asyncio.gather(macro_news_coro, *stock_news_coros)
+    macro_news = news_results[0]
+    stock_news_by_sym: Dict[str, List[Dict[str, Any]]] = dict(zip(news_syms, news_results[1:]))
 
-    macro_news = await fetch_rss_news_for_query("stock+market+closing+bell+OR+after+hours+OR+wall+street+when:2d", max_items=4)
-
-    stock_news_by_sym: Dict[str, List[Dict[str, Any]]] = {}
-    if is_watchlist_mode:
-        for sym in watchlist_tickers[:5]: # Top 5 watchlist stocks
-            stock_news_by_sym[sym] = await fetch_rss_news_for_query(f"{sym}+stock+when:2d", max_items=2)
-
-    # 6. Generate Executive Briefing
+    # 6. Generate Gemini-style Executive Briefing (uses prices + sectors + macro + headlines!)
     llm_briefing = await generate_llm_aftermarket_briefing(
         indices_data=indices_data,
+        macro_data=macro_data,
+        sector_data=sector_data,
         watchlist_data=watchlist_data,
         catalysts=catalysts,
+        macro_news=macro_news,
+        stock_news_by_sym=stock_news_by_sym,
         log_path=log_path
     )
 
@@ -969,6 +1071,7 @@ async def aftermarket_run_pre_flight(
         session_title=session_title,
         session_status=session_status,
         indices_data=indices_data,
+        macro_data=macro_data,
         watchlist_data=watchlist_data,
         sector_data=sector_data,
         catalysts=catalysts,
@@ -978,10 +1081,7 @@ async def aftermarket_run_pre_flight(
         is_watchlist_mode=is_watchlist_mode
     )
 
-    if log_path:
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write("PRE-FLIGHT SUCCESS: After-Market report compiled successfully.\n")
-
+    _log(log_path, "PRE-FLIGHT SUCCESS: After-Market report compiled successfully.")
     return report
 
 
