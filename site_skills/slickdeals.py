@@ -33,6 +33,46 @@ POPULAR_RSS_URL = "https://slickdeals.net/newsearch.php?mode=popdeals&searcharea
 MAX_DEAL_AGE_DAYS = 14  # Exclude deals posted more than 14 days ago
 STAGE1_TIMEOUT_SECONDS = 60.0
 STAGE2_TIMEOUT_SECONDS = 180.0
+STAGE1_MAX_TOKENS = 400
+STAGE2_MAX_TOKENS = 800
+
+# Generic leading qualifiers to skip when picking a frontpage cross-reference keyword
+_GENERIC_FRONTPAGE_WORDS = {
+    "men's", "mens", "women's", "womens", "kids", "kids'", "boys", "girls",
+    "new", "refurb", "refurbished", "cert", "used", "best", "portable", "mini",
+}
+
+
+async def _post_chat_completion(
+    client: httpx.AsyncClient,
+    messages: List[Dict[str, str]],
+    max_tokens: int,
+) -> httpx.Response:
+    """POST to /chat/completions with reasoning disabled; retry without reasoning_effort on HTTP 400."""
+    url = f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions"
+    headers = {"Authorization": f"Bearer {config.LLM_API_KEY}"}
+    payload: Dict[str, Any] = {
+        "model": config.LLM_MODEL,
+        "messages": messages,
+        "stream": False,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "reasoning_effort": "none",
+    }
+    resp = await client.post(url, headers=headers, json=payload)
+    if resp.status_code == 400:
+        payload.pop("reasoning_effort", None)
+        resp = await client.post(url, headers=headers, json=payload)
+    return resp
+
+
+def _frontpage_keyword_matches(query: str, title: str) -> bool:
+    """Match a non-generic query keyword with word boundaries so \"men's\" never matches \"Women's\"."""
+    words = [w.lower() for w in query.split() if len(w) > 1]
+    kw = next((w for w in words if w not in _GENERIC_FRONTPAGE_WORDS), None)
+    if not kw:
+        return False
+    return bool(re.search(rf'(?<![A-Za-z0-9]){re.escape(kw)}(?![A-Za-z0-9])', title, re.IGNORECASE))
 
 # Cache Stage 1 LLM-extracted search terms by raw watchlist item string across runs
 _STAGE1_TERM_CACHE: Dict[str, str] = {}
@@ -182,20 +222,20 @@ def extract_price_and_store(title: str, description: str) -> Tuple[str, str]:
 
     # Filter out order threshold mentions (e.g. "on $50+ orders", "spend $50") so they aren't confused with item price
     filtered_title = re.sub(
-        r'\b(?:on|for|with|after)\s+\$[\d,]+(?:\.\d{2})?\+?\s+(?:orders?|purchases?|min(?:imum)?|cart)\b',
+        r'\b(?:on|for|with|after)\s+\$[\d,]+(?:\.\d{1,2})?\+?\s+(?:orders?|purchases?|min(?:imum)?|cart)\b',
         ' ',
         title,
         flags=re.IGNORECASE
     )
     filtered_title = re.sub(
-        r'\bspend\s+\$[\d,]+(?:\.\d{2})?',
+        r'\bspend\s+\$[\d,]+(?:\.\d{1,2})?',
         ' ',
         filtered_title,
         flags=re.IGNORECASE
     )
 
-    # 1. Price extraction from title (e.g. $49.99, $1,299, from $15, Free)
-    price_match = re.search(r'(?:from\s+)?\$[\d,]+(?:\.\d{2})?', filtered_title, re.IGNORECASE)
+    # 1. Price extraction from title (e.g. $49.99, $52.5, $1,299, from $15, Free)
+    price_match = re.search(r'(?:from\s+)?\$[\d,]+(?:\.\d{1,2})?', filtered_title, re.IGNORECASE)
     if price_match:
         price = price_match.group(0).strip()
     elif re.search(r'\bfree\b', filtered_title, re.IGNORECASE):
@@ -208,18 +248,18 @@ def extract_price_and_store(title: str, description: str) -> Tuple[str, str]:
     # 2. Fallback check in description if title doesn't specify price
     if not price and description:
         filtered_desc = re.sub(
-            r'\b(?:on|for|with|after)\s+\$[\d,]+(?:\.\d{2})?\+?\s+(?:orders?|purchases?|min(?:imum)?|cart)\b',
+            r'\b(?:on|for|with|after)\s+\$[\d,]+(?:\.\d{1,2})?\+?\s+(?:orders?|purchases?|min(?:imum)?|cart)\b',
             ' ',
             description,
             flags=re.IGNORECASE
         )
         filtered_desc = re.sub(
-            r'\bspend\s+\$[\d,]+(?:\.\d{2})?',
+            r'\bspend\s+\$[\d,]+(?:\.\d{1,2})?',
             ' ',
             filtered_desc,
             flags=re.IGNORECASE
         )
-        desc_price_match = re.search(r'(?:from\s+)?\$[\d,]+(?:\.\d{2})?', filtered_desc, re.IGNORECASE)
+        desc_price_match = re.search(r'(?:from\s+)?\$[\d,]+(?:\.\d{1,2})?', filtered_desc, re.IGNORECASE)
         if desc_price_match:
             price = desc_price_match.group(0).strip()
         elif re.search(r'\bfree\b', filtered_desc, re.IGNORECASE):
@@ -447,15 +487,10 @@ Example format:
     fail_reason = ""
     try:
         async with httpx.AsyncClient(timeout=stage1_timeout) as client:
-            resp = await client.post(
-                f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
-                json={
-                    "model": config.LLM_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                    "temperature": 0
-                }
+            resp = await _post_chat_completion(
+                client,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=STAGE1_MAX_TOKENS,
             )
             if resp.status_code == 200:
                 raw = (
@@ -489,7 +524,8 @@ async def validate_candidate_deals_with_llm(
     candidates: List[Dict[str, Any]],
     log_path: str = "",
     warnings: Optional[List[str]] = None,
-    semaphore: Optional[asyncio.Semaphore] = None
+    semaphore: Optional[asyncio.Semaphore] = None,
+    failed_items: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Stage 2: Validate candidate deals against the original full item name and its details.
@@ -537,15 +573,10 @@ Respond with ONLY a JSON object in this format:
     async def _do_validate() -> Tuple[Optional[List[Dict[str, Any]]], str]:
         try:
             async with httpx.AsyncClient(timeout=stage2_timeout) as client:
-                resp = await client.post(
-                    f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
-                    headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
-                    json={
-                        "model": config.LLM_MODEL,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "stream": False,
-                        "temperature": 0
-                    }
+                resp = await _post_chat_completion(
+                    client,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=STAGE2_MAX_TOKENS,
                 )
                 if resp.status_code == 200:
                     raw = (
@@ -585,6 +616,8 @@ Respond with ONLY a JSON object in this format:
         return validated_res
 
     _log(log_path, f"Slickdeals: Stage 2 validation failed for '{target_item}' due to {fail_reason}; dropping {len(candidates)} unverified candidate(s).")
+    if failed_items is not None:
+        failed_items[target_item] = failed_items.get(target_item, 0) + len(candidates)
     if warnings is not None:
         warnings.append(f"Stage 2 validation failed for '{target_item}' ({fail_reason}); unverified candidates were excluded.")
     return []
@@ -599,7 +632,8 @@ def format_deals_report(
     frontpage_matches: List[Dict[str, Any]],
     curated_deals: Optional[List[Dict[str, Any]]] = None,
     is_general_feed: bool = False,
-    warnings: Optional[List[str]] = None
+    warnings: Optional[List[str]] = None,
+    failed_items: Optional[Dict[str, int]] = None,
 ) -> str:
     """Format the results into a markdown summary adhering to 4-tier evaluation format."""
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -658,7 +692,11 @@ def format_deals_report(
                     f"  - **Price**: `{deal['price']}` | **Store**: *{deal['store']}*\n"
                 )
         else:
-            lines.append(f"#### ⚪ {item_name}: No active deals found on Slickdeals\n")
+            unchecked = (failed_items or {}).get(item_name, 0)
+            if unchecked > 0:
+                lines.append(f"#### ⚠️ {item_name}: Validation timed out/failed ({unchecked} candidate{'s' if unchecked != 1 else ''} unchecked)\n")
+            else:
+                lines.append(f"#### ⚪ {item_name}: No active deals found on Slickdeals\n")
 
     if warnings:
         lines.append("### ⚠️ Warnings\n")
@@ -751,9 +789,12 @@ class SlickdealsPlugin(BaseSitePlugin):
 
             # Stage 2: Validate candidate deals against full target item details via LLM (throttled to 1 concurrent request)
             _log(log_path, "Slickdeals: Stage 2 - Validating candidates against item details via LLM...")
+            failed_items: Dict[str, int] = {}
             stage2_sem = asyncio.Semaphore(1)
             val_tasks = [
-                validate_candidate_deals_with_llm(item, deals, log_path=log_path, warnings=warnings, semaphore=stage2_sem)
+                validate_candidate_deals_with_llm(
+                    item, deals, log_path=log_path, warnings=warnings, semaphore=stage2_sem, failed_items=failed_items
+                )
                 for item, deals in zip(watchlist_items, item_deals_list)
             ]
             validated_deals_list = await asyncio.gather(*val_tasks)
@@ -762,19 +803,19 @@ class SlickdealsPlugin(BaseSitePlugin):
             for item_name, deals in zip(watchlist_items, validated_deals_list):
                 target_results[item_name] = deals[:3]
 
-            # Cross-reference frontpage matches and validate with LLM if potential matches exist
+            # Cross-reference frontpage matches using word boundaries and non-generic keywords
             frontpage_candidates: List[Tuple[str, Dict[str, Any]]] = []
             for fp in frontpage_deals:
-                fp_title_lower = fp["title"].lower()
                 for item in watchlist_items:
-                    search_kw = search_terms.get(item, item).split()[0].lower()
-                    if search_kw in fp_title_lower:
+                    if _frontpage_keyword_matches(search_terms.get(item, item), fp["title"]):
                         frontpage_candidates.append((item, fp))
 
             frontpage_matches: List[Dict[str, Any]] = []
             if frontpage_candidates:
                 fp_val_tasks = [
-                    validate_candidate_deals_with_llm(target_item, [deal], log_path=log_path, warnings=warnings, semaphore=stage2_sem)
+                    validate_candidate_deals_with_llm(
+                        target_item, [deal], log_path=log_path, warnings=warnings, semaphore=stage2_sem, failed_items=failed_items
+                    )
                     for target_item, deal in frontpage_candidates
                 ]
                 fp_val_results = await asyncio.gather(*fp_val_tasks)
@@ -784,7 +825,9 @@ class SlickdealsPlugin(BaseSitePlugin):
 
             elapsed = (datetime.now() - start_time).total_seconds()
             _log(log_path, f"Slickdeals: Watchlist search completed in {elapsed:.2f}s.")
-            return format_deals_report(target_results, frontpage_matches, is_general_feed=False, warnings=warnings)
+            return format_deals_report(
+                target_results, frontpage_matches, is_general_feed=False, warnings=warnings, failed_items=failed_items
+            )
 
     def evaluate_outcome(self, result_text: str) -> Optional[str]:
         """
